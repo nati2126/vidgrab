@@ -7,7 +7,6 @@ import ipaddress
 import logging
 import os
 import secrets
-import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -27,6 +26,7 @@ from .errors import VidgrabError
 from .config import Settings
 from .jobs import JobManager
 from .models import QUALITIES, Job, JobOptions, valid_quality
+from .reveal import reveal
 from .store import JobStore
 
 log = logging.getLogger("vidgrab.api")
@@ -250,13 +250,7 @@ def create_app(
     def reveal_file(job_id: str, index: int, m: JobManager = Depends(mgr)):
         if not _is_loopback(settings.host):
             raise HTTPException(403, "reveal is only available when serving locally")
-        path = _job_file(job_id, index, m)
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", "/select,", str(path)])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(path)])
-        else:
-            subprocess.Popen(["xdg-open", str(path.parent)])
+        reveal(_job_file(job_id, index, m))  # opens the folder and brings it to the front
 
     def start_login(m: JobManager, url: str | None, retry_job_id: str | None = None) -> dict:
         # The window opens on the machine running vidgrab, so only offer it locally.

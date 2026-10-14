@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import sys
 import threading
 from pathlib import Path
@@ -186,6 +185,7 @@ def run(settings: Settings) -> int:
     import pystray
 
     from .api import open_in_browser
+    from .reveal import reveal
     from .cli import _server_url
 
     url = f"http://127.0.0.1:{settings.port}"
@@ -211,10 +211,7 @@ def run(settings: Settings) -> int:
 
     def open_folder(_icon=None, _item=None) -> None:
         settings.download_dir.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            os.startfile(settings.download_dir)  # noqa: S606
-        else:
-            open_in_browser(settings.download_dir.as_uri())
+        reveal(settings.download_dir, select=False)
 
     def toggle_autostart(_icon, _item) -> None:
         try:
