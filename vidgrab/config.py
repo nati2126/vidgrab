@@ -70,6 +70,8 @@ class Settings:
     sub_langs: str = "en.*,-live_chat"
     # Cap on how many videos one pasted playlist/channel turns into.
     max_playlist_items: int = 500
+    # Look for yt-dlp updates once a day (notify only; nothing installs on its own).
+    check_updates: bool = True
     # Optional shared secret for the HTTP API (needed only if host isn't loopback).
     api_token: str | None = None
 
@@ -120,5 +122,6 @@ class Settings:
             embed_extras=_env_bool("EMBED", True),
             sub_langs=_env("SUB_LANGS", "en.*,-live_chat") if _env("SUB_LANGS") != "none" else "",
             max_playlist_items=max(1, int(_env("MAX_PLAYLIST", "500"))),
+            check_updates=_env_bool("CHECK_UPDATES", True),
             api_token=_env("API_TOKEN"),
         )

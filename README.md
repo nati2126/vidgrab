@@ -122,6 +122,7 @@ Environment variables (all optional):
 | `VIDGRAB_EMBED` | `true` | Embed thumbnail, chapters, metadata and subtitles |
 | `VIDGRAB_SUB_LANGS` | `en.*,-live_chat` | yt-dlp subtitle languages; `none` to skip subtitles |
 | `VIDGRAB_MAX_PLAYLIST` | `500` | Most videos one pasted playlist/channel turns into |
+| `VIDGRAB_CHECK_UPDATES` | `true` | Daily check for new yt-dlp versions (notify only) |
 | `VIDGRAB_API_TOKEN` | – | Required if you bind to a non-loopback host |
 
 ## Security
@@ -190,6 +191,11 @@ mid-stream quality switch, and a ClearKey EME page that must be refused.
   until cancelled or the timeout.
 * Sites with aggressive bot detection (some Cloudflare setups) may still
   block headless Chrome. Try `--headed`, or `login` once in the profile.
-* Keep yt-dlp current: `uv lock --upgrade-package yt-dlp && uv sync`.
+* Keep yt-dlp current. vidgrab checks once a day (one small request to
+  GitHub) and shows a banner when a new version is out. **Update** records it
+  in `uv.lock`; it installs on the next start (`vidgrab.bat` runs `uv sync`), or
+  right away with **Restart now** in tray mode. Nothing installs without your
+  click. `VIDGRAB_CHECK_UPDATES=false` turns the check off. Click the yt-dlp
+  version in the header to check now.
 
 Only download content you have the right to download.

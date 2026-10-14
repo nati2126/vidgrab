@@ -129,13 +129,13 @@ class Notifier:
 # ---- server in a background thread --------------------------------------------
 
 class ServerThread(threading.Thread):
-    def __init__(self, settings: Settings, on_finished=None) -> None:
+    def __init__(self, settings: Settings, on_finished=None, on_restart=None) -> None:
         super().__init__(name="vidgrab-server", daemon=True)
         import uvicorn
 
         from .api import create_app
 
-        app = create_app(settings, on_finished=on_finished)
+        app = create_app(settings, on_finished=on_finished, on_restart=on_restart)
         self.server = uvicorn.Server(
             uvicorn.Config(app, host=settings.host, port=settings.port, log_config=None, access_log=False)
         )
@@ -196,7 +196,17 @@ def run(settings: Settings) -> int:
 
     icon = pystray.Icon(APP_NAME, make_icon(), "vidgrab")
     notifier = Notifier(lambda message, title: icon.notify(message, title))
-    server = ServerThread(settings, on_finished=notifier)
+
+    def restart() -> None:
+        # Helper waits for us to exit, runs `uv sync` (installs the new
+        # yt-dlp), and starts the tray again.
+        from .updates import spawn_restart
+
+        spawn_restart()
+        icon.visible = False
+        icon.stop()  # run() then stops the server and the process exits
+
+    server = ServerThread(settings, on_finished=notifier, on_restart=restart)
     server.start()
     for _ in range(200):
         if server.started or not server.is_alive():

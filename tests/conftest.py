@@ -24,6 +24,7 @@ def settings(tmp_path: Path) -> Settings:
         browser_timeout=20.0,
         capture_timeout=60.0,
         max_concurrent_jobs=2,
+        check_updates=False,  # tests never call GitHub
     )
     s.ensure_dirs()
     return s

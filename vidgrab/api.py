@@ -28,6 +28,7 @@ from .jobs import JobManager
 from .models import QUALITIES, Job, JobOptions, valid_quality
 from .reveal import reveal
 from .store import JobStore
+from .updates import UpdateChecker
 
 log = logging.getLogger("vidgrab.api")
 STATIC = Path(__file__).parent / "static"
@@ -142,6 +143,7 @@ def create_app(
     settings: Settings | None = None,
     manager: JobManager | None = None,
     on_finished: Callable[[Job], None] | None = None,
+    on_restart: Callable[[], None] | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -158,9 +160,16 @@ def create_app(
         if on_finished:
             manager.add_listener(on_finished)
         await manager.start()
+        checker = UpdateChecker(
+            on_change=lambda st: manager._broadcast({"type": "updates", "updates": update_state(st)})
+        )
+        app.state.updates = checker
+        if settings.check_updates:
+            checker.start()
         try:
             yield
         finally:
+            await checker.stop()
             await manager.stop()
             if own:
                 await manager.browser.close()
@@ -299,6 +308,33 @@ def create_app(
         except asyncio.TimeoutError:
             return {"supported": False, "reason": "timed out while checking this link"}
 
+    def update_state(st) -> dict:
+        return {**st.to_dict(), "can_restart": on_restart is not None}
+
+    @app.get("/api/updates", dependencies=auth)
+    async def updates(request: Request):
+        return update_state(request.app.state.updates.state)
+
+    @app.post("/api/updates/check", dependencies=auth)
+    async def check_updates(request: Request):
+        return update_state(await request.app.state.updates.check())
+
+    @app.post("/api/updates/apply", dependencies=auth)
+    async def apply_update(request: Request):
+        try:
+            return update_state(await request.app.state.updates.apply())
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from e
+
+    @app.post("/api/restart", status_code=202, dependencies=auth)
+    async def restart():
+        """Tray mode only: quit, install the locked yt-dlp, start again.
+        Interrupted downloads resume after the restart."""
+        if on_restart is None or not _is_loopback(settings.host):
+            raise HTTPException(409, "Restart vidgrab yourself (quit it, then run vidgrab.bat) to finish the update.")
+        asyncio.get_running_loop().call_later(0.5, on_restart)
+        return {"restarting": True}
+
     @app.get("/api/settings", dependencies=auth)
     def get_settings():
         return {
@@ -329,7 +365,12 @@ def create_app(
 
         reader = asyncio.ensure_future(drain())
         try:
-            await ws.send_json({"type": "snapshot", "jobs": [j.to_dict() for j in m.list()], "login_open": m.login_open})
+            await ws.send_json({
+                "type": "snapshot",
+                "jobs": [j.to_dict() for j in m.list()],
+                "login_open": m.login_open,
+                "updates": update_state(ws.app.state.updates.state),
+            })
             while not reader.done():
                 get = asyncio.ensure_future(q.get())
                 done, _ = await asyncio.wait({reader, get}, return_when=asyncio.FIRST_COMPLETED)

@@ -80,6 +80,10 @@
   .picker label .size { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
   .picker label .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-width: 560px) { .picker img { width: 96px; } }
+  #updatebanner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #updatebanner[hidden] { display: none; }
+  #updatebanner .msg { flex: 1; min-width: 200px; }
+  .ver { color: var(--muted); font-size: 12px; cursor: pointer; text-decoration: underline dotted; }
   .empty { text-align: center; color: var(--muted); padding: 32px; border: 1px dashed var(--line); border-radius: 10px; }
 </style>
 </head>
@@ -88,6 +92,7 @@
   <header>
     <h1>vidgrab</h1>
     <span class="sub" id="dir"></span>
+    <span class="ver" id="ver" title="Check for yt-dlp updates"></span>
     <span class="conn" id="conn">offline</span>
     <button id="signin" type="button" title="Open a browser window to sign in to a site (Reddit, Instagram, ...)">Sign in to a site</button>
   </header>
@@ -118,6 +123,7 @@
     <button type="button" id="signincancel">Cancel</button>
   </form>
   <div class="picker" id="picker" hidden></div>
+  <div class="banner" id="updatebanner" hidden></div>
   <div class="banner" id="loginbanner" hidden>
     <strong>A sign-in window is open on this PC.</strong>
     Sign in (and complete any "are you human" check), then close the window.
@@ -346,13 +352,54 @@ $('#signinform').addEventListener('submit', async (e) => {
   } catch (err) { $('#formerr').textContent = err.message; }
 });
 
+let updates = null;
+function renderUpdates(u) {
+  if (u) updates = u;
+  u = updates;
+  if (!u) return;
+  $('#ver').textContent = 'yt-dlp ' + u.running + (u.checking ? ' · checking…' : '');
+  const b = $('#updatebanner');
+  let html = '';
+  if (u.applying) html = '<span class="msg">Updating yt-dlp…</span>';
+  else if (u.restart_needed) html = `<span class="msg"><strong>yt-dlp ${esc(u.pending)}</strong> installs when vidgrab restarts.` +
+      (u.can_restart ? ' Downloads in progress resume afterwards.</span><button class="primary" data-up="restart">Restart now</button>'
+                     : ' Quit vidgrab and start it again with vidgrab.bat.</span>');
+  else if (u.available) html = `<span class="msg"><strong>yt-dlp ${esc(u.latest)}</strong> is available (you have ${esc(u.running)}). Updates fix sites that stopped working.</span>` +
+      '<button class="primary" data-up="apply">Update</button><button data-up="dismiss">Later</button>';
+  if (u.error && !u.checking) html += `<span class="msg err">${esc(u.error)}</span>`;
+  const dismissed = (() => { try { return sessionStorage.getItem('vg-update-dismissed') === u.latest; } catch (e) { return false; } })();
+  b.innerHTML = html;
+  b.hidden = !html || (dismissed && !u.restart_needed && !u.applying);
+}
+$('#ver').addEventListener('click', async () => {
+  try { renderUpdates(await api('POST', '/api/updates/check')); } catch (err) { $('#formerr').textContent = err.message; }
+});
+$('#updatebanner').addEventListener('click', async (e) => {
+  const act = e.target.closest('[data-up]')?.dataset.up;
+  if (!act) return;
+  if (act === 'dismiss') {
+    try { sessionStorage.setItem('vg-update-dismissed', updates.latest); } catch (err) {}
+    $('#updatebanner').hidden = true;
+    return;
+  }
+  e.target.disabled = true;
+  try {
+    if (act === 'apply') renderUpdates(await api('POST', '/api/updates/apply'));
+    else if (act === 'restart') {
+      await api('POST', '/api/restart');
+      $('#updatebanner').innerHTML = '<span class="msg">Restarting… this page reconnects by itself.</span>';
+    }
+  } catch (err) { $('#formerr').textContent = err.message; e.target.disabled = false; }
+});
+
 let retryMs = 500;
 function connect() {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/events${token ? '?token=' + encodeURIComponent(token) : ''}`);
   ws.onopen = () => { $('#conn').textContent = 'live'; $('#conn').classList.add('on'); retryMs = 500; };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.type === 'snapshot') { jobs.clear(); for (const j of m.jobs) jobs.set(j.id, j); setLoginOpen(!!m.login_open); }
+    if (m.type === 'snapshot') { jobs.clear(); for (const j of m.jobs) jobs.set(j.id, j); setLoginOpen(!!m.login_open); renderUpdates(m.updates); }
+    else if (m.type === 'updates') renderUpdates(m.updates);
     else if (m.type === 'login') { setLoginOpen(m.open); if (m.error) $('#formerr').textContent = 'Sign-in window: ' + m.error; }
     else if (m.type === 'job') jobs.set(m.job.id, m.job);
     else if (m.type === 'deleted') jobs.delete(m.id);
