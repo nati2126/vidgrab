@@ -1,0 +1,9 @@
+<!doctype html><title>Protected Player</title>
+<video muted></video>
+<script>
+  const v = document.querySelector('video');
+  navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{
+    initDataTypes: ['webm'],
+    videoCapabilities: [{ contentType: 'video/webm; codecs="vp9"' }],
+  }]).then((a) => a.createMediaKeys()).then((mk) => v.setMediaKeys(mk)).catch((e) => console.log(e));
+</script>

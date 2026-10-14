@@ -1,0 +1,15 @@
+<!doctype html><title>Video With Live Ad</title>
+<div id="player"></div>
+<script>
+  const base = ['/li', 've/'].join('');
+  setTimeout(async () => {
+    const pl = await (await fetch(base + 'cam_240p.m3u8')).text();
+    for (const line of pl.split('\n')) if (line && !line.startsWith('#')) fetch(base + line);
+  }, 300);
+  setTimeout(() => {
+    const v = document.createElement('video');
+    v.src = ['/cl', 'ip', '.m', 'p4'].join('');
+    v.muted = true;
+    document.getElementById('player').appendChild(v);
+  }, 800);
+</script>

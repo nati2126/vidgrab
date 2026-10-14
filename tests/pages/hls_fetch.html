@@ -1,0 +1,6 @@
+<!doctype html><title>HLS Fetch Player</title>
+<video muted></video>
+<script>
+  // Mimics hls.js: the manifest is fetched by script, never in the markup.
+  setTimeout(() => fetch(['/hls/ind', 'ex.m', '3u8'].join('')).then((r) => r.text()), 300);
+</script>

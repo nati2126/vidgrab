@@ -1,0 +1,6 @@
+<!doctype html><title>Encrypted HLS Player</title>
+<video muted></video>
+<script>
+  // Like hls.js: playlist fetched by script; it points at an AES-128 key file.
+  setTimeout(() => fetch(['/aes/ind', 'ex.m', '3u8'].join('')).then((r) => r.text()), 300);
+</script>

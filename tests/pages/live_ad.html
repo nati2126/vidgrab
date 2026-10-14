@@ -1,0 +1,9 @@
+<!doctype html><title>Live Ad Only</title>
+<script>
+  // A live-cam ad widget: polls a live playlist and fetches its *.mp4 segments.
+  const base = ['/li', 've/'].join('');
+  setTimeout(async () => {
+    const pl = await (await fetch(base + 'cam_240p.m3u8')).text();
+    for (const line of pl.split('\n')) if (line && !line.startsWith('#')) fetch(base + line);
+  }, 300);
+</script>

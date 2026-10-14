@@ -1,0 +1,13 @@
+<!doctype html><title>Blob Player</title>
+<video muted></video>
+<script>
+  const v = document.querySelector('video');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  ms.addEventListener('sourceopen', async () => {
+    const sb = ms.addSourceBuffer('video/webm; codecs="vp9"');
+    const data = await (await fetch(['/med', 'ia.b', 'in'].join(''))).arrayBuffer();
+    sb.addEventListener('updateend', () => { if (ms.readyState === 'open') ms.endOfStream(); }, { once: true });
+    sb.appendBuffer(data);
+  });
+</script>

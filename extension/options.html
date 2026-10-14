@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Send to vidgrab: options</title>
+<style>
+  :root { --bg: #f6f7f9; --panel: #fff; --text: #16181d; --muted: #6b7280; --line: #e5e7eb; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1115; --panel: #171a21; --text: #e6e8ec; --muted: #9aa3b2; --line: #262b35; --accent: #3b82f6; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  main { max-width: 520px; margin: 32px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  label { display: block; margin: 14px 0 4px; font-weight: 600; }
+  input, select { width: 100%; box-sizing: border-box; font: inherit; padding: 7px 10px; border-radius: 8px;
+                  border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  button { margin-top: 18px; font: inherit; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 0;
+           background: var(--accent); color: #fff; cursor: pointer; }
+  #status { margin-left: 10px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Send to vidgrab</h1>
+  <label for="server">vidgrab address</label>
+  <input id="server" type="url" placeholder="http://127.0.0.1:8765">
+  <div class="hint">Where vidgrab is running. The default works when it runs on this PC.</div>
+
+  <label for="quality">Quality</label>
+  <select id="quality">
+    <option value="best">Best quality</option>
+    <option value="2160">Up to 4K</option>
+    <option value="1440">Up to 1440p</option>
+    <option value="1080">Up to 1080p</option>
+    <option value="720">Up to 720p</option>
+    <option value="480">Up to 480p</option>
+    <option value="360">Up to 360p</option>
+    <option value="audio">Audio only (mp3)</option>
+  </select>
+
+  <label for="token">API token</label>
+  <input id="token" type="password" autocomplete="off">
+  <div class="hint">Only if you set VIDGRAB_API_TOKEN on the vidgrab side.</div>
+
+  <button id="save">Save</button><span id="status"></span>
+</main>
+<script src="options.js"></script>
+</body>
+</html>

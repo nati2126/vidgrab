@@ -1,0 +1,41 @@
+[project]
+name = "vidgrab"
+version = "0.1.0"
+description = "Self-hosted video downloader: yt-dlp first, then a headless-browser resolver for sites yt-dlp can't handle."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp[default,curl-cffi]>=2025.10.22",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "playwright>=1.48",
+    "pystray>=0.19",
+    "pillow>=10",
+]
+
+[project.scripts]
+vidgrab = "vidgrab.cli:main"
+
+[project.gui-scripts]
+vidgrab-tray = "vidgrab.tray:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient`",
+]
+markers = [
+    "browser: needs a Playwright-controlled Chromium/Chrome and ffmpeg",
+]

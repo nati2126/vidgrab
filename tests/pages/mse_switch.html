@@ -1,0 +1,17 @@
+<!doctype html><title>Adaptive Player</title>
+<video muted></video>
+<script>
+  // Low rendition first, then a quality switch to a higher one (new init segment).
+  const v = document.querySelector('video');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  const get = async (n) => (await fetch(n)).arrayBuffer();
+  const append = (sb, d) => new Promise((r) => { sb.addEventListener('updateend', r, { once: true }); sb.appendBuffer(d); });
+  ms.addEventListener('sourceopen', async () => {
+    const sb = ms.addSourceBuffer('video/webm; codecs="vp9"');
+    await append(sb, await get(['/med', 'ia.b', 'in'].join('')));
+    sb.timestampOffset = 3;
+    await append(sb, await get(['/med', 'ia-hi.b', 'in'].join('')));
+    ms.endOfStream();
+  });
+</script>

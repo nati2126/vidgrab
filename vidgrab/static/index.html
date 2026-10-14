@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vidgrab</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232563eb'/%3E%3Cpath d='M8 3v7m-3-3 3 3 3-3M4 13h8' stroke='white' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #16181d; --muted: #6b7280; --line: #e5e7eb;
+    --accent: #2563eb; --accent-text: #fff; --ok: #15803d; --warn: #b45309; --bad: #b91c1c; --bar: #e5e7eb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --panel: #171a21; --text: #e6e8ec; --muted: #9aa3b2; --line: #262b35;
+      --accent: #3b82f6; --ok: #22c55e; --warn: #f59e0b; --bad: #f87171; --bar: #262b35;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 24px 16px 64px; }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .conn { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .conn::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                  background: var(--bad); margin-right: 6px; vertical-align: middle; }
+  .conn.on::before { background: var(--ok); }
+  form { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  textarea { width: 100%; min-height: 64px; resize: vertical; border: 1px solid var(--line); border-radius: 8px;
+             padding: 10px; background: var(--bg); color: var(--text); font: inherit; }
+  textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap; }
+  select, button { font: inherit; border-radius: 8px; border: 1px solid var(--line); padding: 7px 12px;
+                   background: var(--panel); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .hint { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .err { color: var(--bad); font-size: 13px; margin-top: 6px; min-height: 1em; }
+  .toolbar { display: flex; gap: 8px; margin: 20px 0 8px; align-items: center; }
+  .toolbar .count { color: var(--muted); font-size: 13px; }
+  .toolbar .spacer { flex: 1; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  li { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .top { display: flex; gap: 10px; align-items: flex-start; }
+  .title { font-weight: 600; word-break: break-word; }
+  .url { color: var(--muted); font-size: 12px; word-break: break-all; }
+  .chip { flex: none; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+          padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor; color: var(--muted); }
+  .chip.done { color: var(--ok); } .chip.failed { color: var(--bad); } .chip.drm { color: var(--warn); }
+  .chip.downloading, .chip.resolving, .chip.processing { color: var(--accent); }
+  .grow { flex: 1; min-width: 0; }
+  .bar { height: 6px; background: var(--bar); border-radius: 3px; overflow: hidden; margin: 10px 0 6px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); transition: width .25s; }
+  .bar.indet > i { width: 30% !important; animation: slide 1.2s infinite ease-in-out; }
+  @keyframes slide { from { margin-left: -30%; } to { margin-left: 100%; } }
+  .meta { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+  .meta .msg { color: var(--text); }
+  .error { color: var(--bad); font-size: 12px; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
+  .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .actions button, .actions a { font-size: 12px; padding: 4px 10px; }
+  .actions a { border: 1px solid var(--line); border-radius: 8px; color: var(--text); text-decoration: none; }
+  .banner { background: var(--panel); border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;
+            margin-top: 12px; font-size: 13px; }
+  .banner strong { color: var(--accent); }
+  #signinform { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  #signinform[hidden] { display: none; }
+  #signinform input { flex: 1; min-width: 200px; font: inherit; border: 1px solid var(--line); border-radius: 8px;
+                      padding: 7px 10px; background: var(--panel); color: var(--text); }
+  .actions button.primary { font-weight: 600; }
+  .picker { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 12px; }
+  .picker[hidden] { display: none; }
+  .picker .head { display: flex; gap: 12px; align-items: flex-start; }
+  .picker img { width: 160px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: var(--bar); flex: none; }
+  .picker .muted { color: var(--muted); font-size: 13px; }
+  .picker .opts { display: grid; gap: 4px; margin: 12px 0; max-height: 320px; overflow: auto; }
+  .picker label { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+  .picker label:hover { background: var(--bg); }
+  .picker label .size { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .picker label .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 560px) { .picker img { width: 96px; } }
+  .empty { text-align: center; color: var(--muted); padding: 32px; border: 1px dashed var(--line); border-radius: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>vidgrab</h1>
+    <span class="sub" id="dir"></span>
+    <span class="conn" id="conn">offline</span>
+    <button id="signin" type="button" title="Open a browser window to sign in to a site (Reddit, Instagram, ...)">Sign in to a site</button>
+  </header>
+
+  <form id="form">
+    <textarea id="urls" placeholder="Paste one or more video page URLs (one per line)" autofocus></textarea>
+    <div class="row">
+      <select id="quality" aria-label="Quality">
+        <option value="best">Best quality</option>
+        <option value="2160">Up to 4K</option>
+        <option value="1440">Up to 1440p</option>
+        <option value="1080">Up to 1080p</option>
+        <option value="720">Up to 720p</option>
+        <option value="480">Up to 480p</option>
+        <option value="360">Up to 360p</option>
+        <option value="audio">Audio only (mp3)</option>
+      </select>
+      <button class="primary" id="go" type="submit">Download</button>
+      <button id="choose" type="button" title="See available qualities and sizes, or pick videos from a playlist">Choose quality…</button>
+      <span class="hint">Ctrl+Enter to submit</span>
+    </div>
+    <div class="err" id="formerr"></div>
+  </form>
+
+  <form id="signinform" hidden>
+    <input id="signinurl" type="url" placeholder="Site to sign in to, e.g. https://www.reddit.com/login" required>
+    <button class="primary" type="submit">Open sign-in window</button>
+    <button type="button" id="signincancel">Cancel</button>
+  </form>
+  <div class="picker" id="picker" hidden></div>
+  <div class="banner" id="loginbanner" hidden>
+    <strong>A sign-in window is open on this PC.</strong>
+    Sign in (and complete any "are you human" check), then close the window.
+    vidgrab keeps the session for future downloads.
+  </div>
+
+  <div class="toolbar">
+    <span class="count" id="count"></span>
+    <span class="spacer"></span>
+    <button id="clear" type="button">Clear finished</button>
+  </div>
+  <ul id="jobs"></ul>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const token = new URLSearchParams(location.search).get('token') || '';
+const H = token ? { Authorization: 'Bearer ' + token } : {};
+const jobs = new Map();
+const ACTIVE = new Set(['queued', 'resolving', 'downloading', 'processing']);
+const STATUS_LABEL = { drm: 'DRM' };
+
+try { const q = localStorage.getItem('vg-quality'); if (q) $('#quality').value = q; } catch (e) {}
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method, headers: { ...H, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    let msg = res.status + ' ' + res.statusText;
+    try { const j = await res.json(); msg = typeof j.detail === 'string' ? j.detail : (j.detail?.[0]?.msg || msg); } catch (e) {}
+    throw new Error(msg);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+const fmtBytes = (n) => {
+  if (n == null) return '';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+};
+const fmtEta = (s) => {
+  if (s == null) return '';
+  s = Math.round(s);
+  return s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const basename = (p) => p.split(/[\\/]/).pop();
+
+function render() {
+  const list = [...jobs.values()].sort((a, b) => b.created_at - a.created_at);
+  const active = list.filter((j) => ACTIVE.has(j.status)).length;
+  $('#count').textContent = list.length ? `${list.length} job${list.length > 1 ? 's' : ''}${active ? `, ${active} active` : ''}` : '';
+  const ul = $('#jobs');
+  if (!list.length) { ul.innerHTML = '<div class="empty">No downloads yet.</div>'; return; }
+  ul.innerHTML = list.map((j) => {
+    const running = ACTIVE.has(j.status);
+    const pct = j.progress != null ? Math.round(j.progress * 1000) / 10 : null;
+    const indet = running && j.status !== 'queued' && pct == null;
+    const meta = [
+      j.message && `<span class="msg">${esc(j.message)}</span>`,
+      running && pct != null && `<span>${pct}%</span>`,
+      running && j.downloaded_bytes && `<span>${fmtBytes(j.downloaded_bytes)}${j.total_bytes ? ' / ' + fmtBytes(j.total_bytes) : ''}</span>`,
+      running && j.speed && `<span>${fmtBytes(j.speed)}/s</span>`,
+      running && j.eta && `<span>ETA ${fmtEta(j.eta)}</span>`,
+      j.method && `<span>via ${esc(j.method)}</span>`,
+    ].filter(Boolean).join('');
+    const files = (j.files || []).map((f, i) => `
+      <a href="/api/jobs/${j.id}/files/${i}${token ? '?token=' + encodeURIComponent(token) : ''}" download>Save ${esc(basename(f))}</a>
+      <button data-act="reveal" data-id="${j.id}" data-i="${i}">Show in folder</button>`).join('');
+    return `<li>
+      <div class="top">
+        <div class="grow">
+          <div class="title">${esc(j.title || basename(new URL(j.url).pathname) || new URL(j.url).hostname)}</div>
+          <div class="url">${esc(j.url)}</div>
+        </div>
+        <span class="chip ${j.status}">${STATUS_LABEL[j.status] || j.status}</span>
+      </div>
+      ${running ? `<div class="bar ${indet ? 'indet' : ''}"><i style="width:${pct ?? 0}%"></i></div>` : ''}
+      <div class="meta">${meta}</div>
+      ${j.error ? `<div class="error">${esc(j.error)}</div>` : ''}
+      <div class="actions">
+        ${files}
+        ${!running && j.hint === 'login' ? `<button class="primary" data-act="login" data-id="${j.id}">Sign in &amp; retry</button>` : ''}
+        ${running ? `<button data-act="cancel" data-id="${j.id}">Cancel</button>` : j.status === 'drm' ? '' : `<button data-act="retry" data-id="${j.id}">${j.status === 'done' ? 'Download again' : 'Retry'}</button>`}
+        <button data-act="remove" data-id="${j.id}">Remove</button>
+      </div>
+    </li>`;
+  }).join('');
+}
+
+let renderQueued = false;
+const scheduleRender = () => { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } };
+
+$('#jobs').addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const { act, id, i } = b.dataset;
+  b.disabled = true;
+  try {
+    if (act === 'cancel') await api('POST', `/api/jobs/${id}/cancel`);
+    else if (act === 'retry') await api('POST', `/api/jobs/${id}/retry`);
+    else if (act === 'reveal') await api('POST', `/api/jobs/${id}/files/${i}/reveal`);
+    else if (act === 'login') { await api('POST', `/api/jobs/${id}/login`); setLoginOpen(true); }
+    else if (act === 'remove') { await api('DELETE', `/api/jobs/${id}`); jobs.delete(id); scheduleRender(); }
+  } catch (err) { $('#formerr').textContent = err.message; }
+  finally { b.disabled = false; }
+});
+
+const parseUrls = () => $('#urls').value.split(/\s+/).map((s) => s.trim()).filter(Boolean);
+const fmtDur = (s) => {
+  if (!s) return '';
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+};
+
+async function queue(urls, quality) {
+  for (const j of await api('POST', '/api/jobs', { urls, quality })) jobs.set(j.id, j);
+  scheduleRender();
+}
+
+function closePicker() { $('#picker').hidden = true; $('#picker').innerHTML = ''; }
+
+$('#choose').addEventListener('click', async () => {
+  const urls = parseUrls();
+  $('#formerr').textContent = '';
+  if (urls.length !== 1) { $('#formerr').textContent = 'Paste one link to choose its quality.'; return; }
+  const url = urls[0];
+  const box = $('#picker');
+  box.hidden = false;
+  box.innerHTML = '<div class="muted">Checking what this link offers…</div>';
+  $('#choose').disabled = true;
+  try { renderPicker(url, await api('POST', '/api/probe', { url })); }
+  catch (err) { box.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  finally { $('#choose').disabled = false; }
+});
+
+function renderPicker(url, info) {
+  const box = $('#picker');
+  const head = (sub) => `<div class="head">
+      ${info.thumbnail ? `<img src="${esc(info.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
+      <div><div class="title">${esc(info.title || url)}</div><div class="muted">${sub}</div></div>
+    </div>`;
+  const actions = (label) => `<div class="row">
+      <button class="primary" data-pick="go" type="button">${label}</button>
+      <button data-pick="cancel" type="button">Cancel</button>
+    </div>`;
+
+  if (!info.supported) {
+    box.innerHTML = info.drm
+      ? `<div class="err">${esc(info.reason)}</div>${actions('Download anyway').replace('class="primary" ', '')}`
+      : `<div class="muted">This page can't be previewed. vidgrab will look for the video in the browser when you download, at the best quality it finds.</div>${actions('Download')}`;
+  } else if (info.playlist) {
+    const items = info.entries.map((e, i) => `<label><input type="checkbox" data-i="${i}" checked>
+        <span class="t">${esc(e.title || e.url)}</span><span class="size">${fmtDur(e.duration)}</span></label>`).join('');
+    box.innerHTML = head(`${info.count} videos${info.uploader ? ' · ' + esc(info.uploader) : ''}`) +
+      `<div class="row"><label style="padding:0"><input type="checkbox" id="pickall" checked> Select all</label></div>
+       <div class="opts">${items}</div>` + actions('Download selected');
+    $('#pickall').addEventListener('change', (e) => box.querySelectorAll('.opts input').forEach((c) => { c.checked = e.target.checked; }));
+  } else {
+    const opts = info.options.map((o, i) => `<label><input type="radio" name="q" value="${o.quality}" ${i === 0 ? 'checked' : ''}>
+        <span>${esc(o.label)}</span><span class="size">${o.size ? '~' + fmtBytes(o.size) : ''}</span></label>`).join('');
+    const sub = [info.uploader && esc(info.uploader), fmtDur(info.duration), info.is_live && 'LIVE'].filter(Boolean).join(' · ');
+    box.innerHTML = head(sub) + `<div class="opts">${opts}</div>` + actions('Download');
+  }
+
+  box.querySelector('[data-pick="cancel"]').addEventListener('click', closePicker);
+  box.querySelector('[data-pick="go"]').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      if (info.supported && info.playlist) {
+        const urls = [...box.querySelectorAll('.opts input:checked')].map((c) => info.entries[c.dataset.i].url);
+        if (!urls.length) { e.target.disabled = false; return; }
+        await queue(urls, $('#quality').value);
+      } else {
+        const picked = box.querySelector('input[name="q"]:checked');
+        await queue([url], picked ? picked.value : 'best');
+      }
+      closePicker();
+      $('#urls').value = '';
+    } catch (err) { $('#formerr').textContent = err.message; e.target.disabled = false; }
+  });
+}
+
+$('#form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const urls = parseUrls();
+  if (!urls.length) return;
+  const quality = $('#quality').value;
+  try { localStorage.setItem('vg-quality', quality); } catch (e) {}
+  $('#go').disabled = true; $('#formerr').textContent = '';
+  try {
+    await queue(urls, quality);
+    $('#urls').value = '';
+    closePicker();
+  } catch (err) { $('#formerr').textContent = err.message; }
+  finally { $('#go').disabled = false; }
+});
+$('#urls').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('#form').requestSubmit(); });
+
+$('#clear').addEventListener('click', async () => {
+  const done = [...jobs.values()].filter((j) => !ACTIVE.has(j.status));
+  for (const j of done) { try { await api('DELETE', `/api/jobs/${j.id}`); jobs.delete(j.id); } catch (e) {} }
+  scheduleRender();
+});
+
+function setLoginOpen(open) {
+  $('#loginbanner').hidden = !open;
+  $('#signin').disabled = open;
+}
+$('#signin').addEventListener('click', () => {
+  $('#signinform').hidden = false;
+  $('#signinurl').focus();
+});
+$('#signincancel').addEventListener('click', () => { $('#signinform').hidden = true; });
+$('#signinform').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('#formerr').textContent = '';
+  try {
+    await api('POST', '/api/login', { url: $('#signinurl').value.trim() });
+    $('#signinform').hidden = true;
+    setLoginOpen(true);
+  } catch (err) { $('#formerr').textContent = err.message; }
+});
+
+let retryMs = 500;
+function connect() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/events${token ? '?token=' + encodeURIComponent(token) : ''}`);
+  ws.onopen = () => { $('#conn').textContent = 'live'; $('#conn').classList.add('on'); retryMs = 500; };
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'snapshot') { jobs.clear(); for (const j of m.jobs) jobs.set(j.id, j); setLoginOpen(!!m.login_open); }
+    else if (m.type === 'login') { setLoginOpen(m.open); if (m.error) $('#formerr').textContent = 'Sign-in window: ' + m.error; }
+    else if (m.type === 'job') jobs.set(m.job.id, m.job);
+    else if (m.type === 'deleted') jobs.delete(m.id);
+    scheduleRender();
+  };
+  ws.onclose = () => {
+    $('#conn').textContent = 'reconnecting'; $('#conn').classList.remove('on');
+    setTimeout(connect, retryMs); retryMs = Math.min(retryMs * 2, 10000);
+  };
+}
+
+api('GET', '/api/settings').then((s) => { $('#dir').textContent = '→ ' + s.download_dir; }).catch(() => {});
+render();
+connect();
+</script>
+</body>
+</html>

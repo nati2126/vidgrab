@@ -1,0 +1,217 @@
+from vidgrab.engine import format_selector, is_drm_message, quality_options, wants_impersonation
+from vidgrab.media import classify, detect_block, needs_login, inspect_manifest, rank, replay_headers, safe_filename, to_netscape_cookies
+from vidgrab.models import MediaCandidate, MediaKind
+
+
+def test_classify_manifests_and_files():
+    assert classify("https://cdn.x/a/master.m3u8?tok=1", None) is MediaKind.HLS
+    assert classify("https://cdn.x/api/play", "application/vnd.apple.mpegURL") is MediaKind.HLS
+    assert classify("https://cdn.x/manifest.mpd", None) is MediaKind.DASH
+    assert classify("https://cdn.x/movie.mp4", "video/mp4") is MediaKind.FILE
+    assert classify("https://cdn.x/stream", "video/webm; codecs=vp9") is MediaKind.FILE
+
+
+def test_classify_rejects_segments_ads_and_non_http():
+    assert classify("https://cdn.x/seg-00012.ts", "video/mp2t") is None
+    assert classify("https://cdn.x/v/chunk-3.m4s", None) is None
+    assert classify("https://cdn.x/v/segment_12.mp4", "video/mp4") is None
+    assert classify("https://cdn.x/v/init.mp4", "video/mp4") is None
+    assert classify("https://pubads.g.doubleclick.net/ad.mp4", "video/mp4") is None
+    assert classify("blob:https://x/123", "video/mp4") is None
+    assert classify("https://x/page.html", "text/html") is None
+
+
+def test_inspect_hls():
+    master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow.m3u8\n"
+    info = inspect_manifest(MediaKind.HLS, master)
+    assert info.is_master and not info.drm and not info.live
+    aes = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k.key"\n#EXTINF:2,\nseg0.ts\n#EXT-X-ENDLIST\n'
+    info = inspect_manifest(MediaKind.HLS, aes)
+    assert not info.drm and not info.live  # plain AES is not DRM; ENDLIST means VOD
+    fairplay = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+    assert inspect_manifest(MediaKind.HLS, fairplay).drm
+    widevine = '#EXT-X-KEY:METHOD=SAMPLE-CTR,KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"'
+    assert inspect_manifest(MediaKind.HLS, widevine).drm
+
+
+def test_inspect_live_hls_lists_segments():
+    live = (
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:230\n"
+        '#EXT-X-MAP:URI="init_240p.mp4"\n'
+        "#EXTINF:2.0,\n256735622_240p_h264_230_zAb46.mp4?t=1\n"
+        '#EXT-X-PART:DURATION=0.5,URI="part_231.0.mp4"\n'
+    )
+    info = inspect_manifest(MediaKind.HLS, live, "https://cdn.x/b-hls-26/256735622/256735622_240p.m3u8?p=1")
+    assert info.live and not info.is_master
+    assert info.segments == {
+        "https://cdn.x/b-hls-26/256735622/init_240p.mp4",
+        "https://cdn.x/b-hls-26/256735622/256735622_240p_h264_230_zAb46.mp4",
+        "https://cdn.x/b-hls-26/256735622/part_231.0.mp4",
+    }
+
+
+def test_inspect_dash():
+    clear = inspect_manifest(MediaKind.DASH, "<MPD><Period><AdaptationSet/></Period></MPD>")
+    assert clear.is_master and not clear.drm and not clear.live
+    cenc = '<MPD><AdaptationSet><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011"/></AdaptationSet></MPD>'
+    assert inspect_manifest(MediaKind.DASH, cenc).drm
+    assert inspect_manifest(MediaKind.DASH, '<MPD type="dynamic" profiles="x">').live
+
+
+def test_rank_prefers_master_dedupes_and_penalises_previews():
+    cands = [
+        MediaCandidate("https://c/preview.mp4", MediaKind.FILE, size=50_000_000),
+        MediaCandidate("https://c/v/720.m3u8?a=1", MediaKind.HLS),
+        MediaCandidate("https://c/v/master.m3u8?a=1", MediaKind.HLS, is_master=True),
+        MediaCandidate("https://c/v/master.m3u8?a=2", MediaKind.HLS, is_master=True),
+    ]
+    ranked = rank(cands)
+    assert ranked[0].url.startswith("https://c/v/master.m3u8")
+    assert len(ranked) == 3
+    assert ranked[-1].url == "https://c/preview.mp4"
+
+
+def test_rank_drops_playlist_segments_and_sinks_live_streams():
+    seg = "https://cdn/live/256735622_240p_h264_230_zAb46.mp4"
+    cands = [
+        MediaCandidate("https://cdn/live/256735622_240p.m3u8", MediaKind.HLS, live=True),
+        MediaCandidate(seg + "?t=1", MediaKind.FILE, size=300_000),
+        MediaCandidate("https://site/video.mp4", MediaKind.FILE, size=5_000_000),
+    ]
+    ranked = rank(cands, segments={seg})
+    assert [c.url for c in ranked] == ["https://site/video.mp4", "https://cdn/live/256735622_240p.m3u8"]
+
+
+def test_replay_headers_filters():
+    out = replay_headers({
+        "referer": "https://site/", "user-agent": "UA", "cookie": "secret=1",
+        "x-playback-token": "t", "x-client-data": "chrome-telemetry", "accept-encoding": "gzip",
+    })
+    assert out == {"Referer": "https://site/", "User-Agent": "UA", "X-Playback-Token": "t"}
+
+
+def test_netscape_cookies():
+    text = to_netscape_cookies([
+        {"name": "sid", "value": "abc", "domain": ".site.com", "path": "/", "secure": True, "expires": 1999999999.5},
+        {"name": "s", "value": "x", "domain": "cdn.site.com", "path": "/", "secure": False, "expires": -1},
+    ])
+    lines = text.splitlines()
+    assert lines[0] == "# Netscape HTTP Cookie File"
+    assert lines[2].split("\t") == [".site.com", "TRUE", "/", "TRUE", "1999999999", "sid", "abc"]
+    assert lines[3].split("\t")[1] == "FALSE" and lines[3].split("\t")[4] == "0"
+
+
+def test_safe_filename():
+    assert safe_filename('a/b:c*?"<>|d') == "a b c d"
+    assert safe_filename("100% real") == "100%% real"
+    assert safe_filename("100% real", escape=False) == "100% real"
+    assert safe_filename("CON") == "video"
+    assert safe_filename("  ...  ") == "video"
+    assert len(safe_filename("x" * 500)) == 150
+
+
+def test_drm_message_detection_ignores_urls():
+    assert is_drm_message("ERROR: [Foo] 123: This video is DRM protected")
+    assert is_drm_message("Requested format is DRM-protected")
+    assert not is_drm_message("ERROR: Unsupported URL: https://example.com/drm.html")
+    assert not is_drm_message("HTTP Error 403 on https://cdn.example/drm/master.m3u8")
+
+
+def test_format_selector():
+    assert format_selector("best") == "bv*+ba/b"
+    assert format_selector("audio") == "ba/b"
+    assert "height<=720" in format_selector("720")
+
+
+def test_needs_login():
+    assert needs_login("[Reddit] 1x5pij7: Account authentication is required. Use --cookies-from-browser")
+    assert needs_login("[Instagram] abc: Requested content is not available, rate-limit reached or login required")
+    assert needs_login("Sign in to confirm your age. This video may be inappropriate for some users.")
+    assert not needs_login("HTTP Error 404: Not Found")
+    assert not needs_login("Unable to download webpage: timed out")
+
+
+def test_detect_block():
+    reddit = "Prove your humanity\nWe're committed to safety and security. But not for bots."
+    assert detect_block("Reddit - Prove your humanity", reddit) == "Prove your humanity"
+    assert detect_block("Just a moment...", "Checking if the site connection is secure")
+    assert detect_block("Instagram", "Log in to continue") is not None
+    assert detect_block("Funny cat video", "Posted by u/someone. 1.2k comments") is None
+
+
+def test_quality_options_from_formats():
+    info = {
+        "duration": 100,
+        "formats": [
+            {"format_id": "a", "vcodec": "none", "acodec": "opus", "abr": 128, "filesize": 1_600_000},
+            {"format_id": "v360", "vcodec": "avc1", "acodec": "none", "height": 360, "tbr": 500, "filesize": 6_000_000},
+            {"format_id": "v720", "vcodec": "avc1", "acodec": "none", "height": 720, "tbr": 1500},
+            {"format_id": "v1080", "vcodec": "vp9", "acodec": "none", "height": 1080, "fps": 60, "filesize": 40_000_000},
+            {"format_id": "muxed", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "tbr": 600, "filesize": 7_000_000},
+        ],
+    }
+    opts = quality_options(info)
+    assert [o["quality"] for o in opts] == ["best", "720", "360", "audio"]
+    assert opts[0]["label"] == "1080p60" and opts[0]["size"] == 41_600_000
+    assert opts[1]["size"] == 1500 * 1000 // 8 * 100 + 1_600_000  # estimated from bitrate
+    assert opts[-1]["size"] == 1_600_000
+
+
+def test_quality_options_single_file_site():
+    opts = quality_options({"formats": [{"format_id": "0", "url": "x", "filesize": 5}]})
+    assert [o["quality"] for o in opts] == ["best", "audio"]
+
+
+def test_wants_impersonation():
+    assert wants_impersonation(
+        '[generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge; '
+        'try again with  --extractor-args "generic:impersonate"')
+    assert wants_impersonation("The extractor is attempting impersonation, but no impersonate target is available")
+    assert not wants_impersonation("HTTP Error 404: Not Found")
+
+
+def _fake_run(attempts, outcomes, tmp_path):
+    """Stand-in for engine._run: records each attempt's options, then plays `outcomes`."""
+    def run(url, opts, cancel, *, download):
+        attempts.append(opts)
+        outcome = outcomes[len(attempts) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        f = tmp_path / "v.mp4"
+        f.write_bytes(b"x")
+        return {"title": "t", "requested_downloads": [{"filepath": str(f)}]}
+    return run
+
+
+CF = 'Got HTTP Error 403 caused by Cloudflare anti-bot challenge; try again with --extractor-args "generic:impersonate"'
+
+
+def test_cloudflare_block_retries_once_as_browser(settings, tmp_path, monkeypatch):
+    import threading
+
+    from vidgrab import engine
+
+    attempts, messages = [], []
+    monkeypatch.setattr(engine, "_run", _fake_run(attempts, [engine.YtdlpFailed(CF), "ok"], tmp_path))
+    res = engine.download("https://site/v", settings, job_id="j", quality="best",
+                          report=lambda **f: messages.append(f.get("message")), cancel=threading.Event())
+    assert res.files and len(attempts) == 2
+    assert "impersonate" not in attempts[0]
+    assert attempts[1]["extractor_args"] == {"generic": {"impersonate": [""]}}
+    assert repr(attempts[1]["impersonate"]).startswith("ImpersonateTarget(")
+    assert any("bot protection" in (m or "") for m in messages)
+
+
+def test_impersonation_is_tried_only_once(settings, tmp_path, monkeypatch):
+    import threading
+
+    import pytest
+
+    from vidgrab import engine
+
+    attempts = []
+    monkeypatch.setattr(engine, "_run", _fake_run(attempts, [engine.YtdlpFailed(CF)] * 5, tmp_path))
+    with pytest.raises(engine.YtdlpFailed, match="Cloudflare"):
+        engine.download("https://site/v", settings, job_id="j", quality="best",
+                        report=lambda **f: None, cancel=threading.Event())
+    assert len(attempts) == 2  # plain, then as a browser; no loop

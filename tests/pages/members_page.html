@@ -1,0 +1,6 @@
+<!doctype html><title>Members Video</title>
+<video muted></video>
+<script>
+  // Player loads the stream by script; the stream also needs the session.
+  setTimeout(() => fetch(['/members/hls/ind', 'ex.m', '3u8'].join('')).then((r) => r.text()), 300);
+</script>

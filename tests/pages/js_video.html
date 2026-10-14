@@ -1,0 +1,11 @@
+<!doctype html><title>Injected Player</title>
+<div id="player"></div>
+<script>
+  // URL assembled at runtime so no static scraper can see it.
+  setTimeout(() => {
+    const v = document.createElement('video');
+    v.src = ['/cl', 'ip', '.m', 'p4'].join('');
+    v.muted = true; v.controls = true;
+    document.getElementById('player').appendChild(v);
+  }, 500);
+</script>
