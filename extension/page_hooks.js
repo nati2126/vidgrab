@@ -256,6 +256,10 @@
       const jw = window.jwplayer && window.jwplayer();
       const item = jw && jw.getPlaylistItem && jw.getPlaylistItem();
       if (item) { reportSource('jwplayer', item.file); for (const src of item.sources || []) reportSource('jwplayer', src.file); }
+      // Media written into the page's markup, even if never requested.
+      for (const el of document.querySelectorAll('video[src], video source[src], audio source[src]')) {
+        reportSource('page', el.getAttribute('src'));
+      }
     } catch (e) {}
     let best = null;
     for (const v of document.querySelectorAll('video')) {

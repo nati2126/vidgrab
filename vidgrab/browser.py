@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -278,7 +279,39 @@ _PLAYERS_JS = """
     const item = jw && jw.getPlaylistItem && jw.getPlaylistItem();
     if (item) { add('jwplayer', item.file); for (const src of item.sources || []) add('jwplayer', src.file); }
   } catch (e) {}
+  // Media written into the page's own markup, even if never requested (e.g. a
+  // player that waits for a click, or preload="none").
+  for (const el of document.querySelectorAll('video[src], video source[src], audio source[src]')) {
+    add('page', el.getAttribute('src'));
+  }
   return out;
+}
+"""
+
+# Server pickers: "Server 1 / Server 2", "STREAM VO / STREAM DD", "Mirror"...
+# Many sites only create the player iframe once one is clicked. Marks the
+# clickable ones (innermost, visible, and never a link that would leave the
+# page) with data-vg-server=<n> and returns how many there are.
+_SERVERS_JS = r"""
+() => {
+  const label = /^(server|stream|mirror|source|player|host|link|option|watch)\b|\b(server|mirror)\s*\d*$/i;
+  const named = /server|mirror|btn-iframe|player-option|source-btn|embed-btn|host-btn/i;
+  const looks = (el) => {
+    const t = (el.innerText || '').trim();
+    if (!t || t.length > 24) return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const tagged = named.test(el.id + ' ' + cls)
+      || ['data-localize', 'data-embed', 'data-server', 'data-video', 'data-iframe'].some((a) => el.hasAttribute(a));
+    if (!label.test(t) && !tagged) return false;
+    const href = el.getAttribute('href');
+    if (el.tagName === 'A' && href && !/^(#|javascript:)/i.test(href.trim())) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const all = [...document.querySelectorAll('a, button, li, span, div')].filter(looks);
+  const inner = all.filter((el) => !all.some((o) => o !== el && el.contains(o)));
+  inner.slice(0, 8).forEach((el, i) => el.setAttribute('data-vg-server', String(i)));
+  return Math.min(inner.length, 8);
 }
 """
 
@@ -414,6 +447,9 @@ PLAY_SELECTORS = (
     "[class*='big-play' i]",
 )
 
+SERVER_CLICK_AFTER = 5.0  # nothing playing and no supported embed: try the page's server buttons
+SERVER_WAIT = 6.0  # time each server gets to produce a player before the next is tried
+MAX_SERVERS = 4
 SETTLE_SECONDS = 4.0  # longest to keep listening after the first hit; the main video may come next
 QUIET_SECONDS = 2.0  # ...but stop once no new stream URL has shown up for this long
 MASTER_SETTLE_SECONDS = 1.5  # already have a master playlist: little better can still show up
@@ -896,6 +932,11 @@ class BrowserManager:
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=self.settings.browser_timeout * 1000)
         except Exception as e:
+            # The site couldn't be reached at all (reset, refused, no such host...):
+            # say so now rather than waiting for a player on an error page.
+            if (m := re.search(r"net::(ERR_[A-Z_]+)", str(e))) and m[1] != "ERR_ABORTED":
+                raise VidgrabError(f"Couldn't open the page ({m[1]}). The site may be down, "
+                                   "or blocked on this network.") from None
             # A slow page may still have a working player; keep going.
             log.info("Navigation incomplete for %s: %s", url, e)
 
@@ -1011,6 +1052,7 @@ class BrowserManager:
             seen_urls: set[str] = set()
             last_block_check = 0.0
             last_embed_check = 0.0
+            servers_tried, last_server_click = 0, 0.0
             attempt = 0
             while loop.time() < deadline:
                 if cancel.is_set():
@@ -1029,17 +1071,27 @@ class BrowserManager:
                         break
                 elif events.mse_at and time.monotonic() - events.mse_at > MSE_GIVE_UP_SECONDS:
                     break
-                elif now - start >= EMBED_CHECK_AFTER and now - last_embed_check >= 2:
-                    last_embed_check = now
-                    if await self._supported_embeds(page):
-                        log.info("Nothing playing yet, but there's a supported embedded player; using it")
-                        break
+                elif now - start >= EMBED_CHECK_AFTER and now - last_embed_check >= 2 and (
+                        last_embed_check := now) and (
+                        await self._supported_embeds(page) or await self._page_sources(page)):
+                    log.info("Nothing playing yet, but there's a supported embedded player or a video "
+                             "address in the page; using it")
+                    break
                 elif not events.mse and now - start >= BLOCK_CHECK_AFTER and now - last_block_check >= 2:
                     # A bot check / login wall won't turn into a video by waiting.
                     last_block_check = now
                     if detect_block(await _eval_quiet(page, "document.title"),
                                     await _eval_quiet(page, "document.body ? document.body.innerText : ''")):
                         break
+                if (not urls and not events.mse and now - start >= SERVER_CLICK_AFTER and servers_tried < MAX_SERVERS
+                        and now - last_server_click >= SERVER_WAIT):
+                    # A server picker: the player only appears once one is chosen.
+                    if await self._click_server(page, servers_tried):
+                        servers_tried += 1
+                        attempt = 0  # nudge the new player too
+                        deadline = max(deadline, now + SERVER_WAIT + 2)
+                    # (none yet: a slow page may still be adding them, so look again later)
+                    last_server_click = now
                 if not urls and attempt < 5 and now - start >= 1.5 * attempt:
                     await self._nudge(page, attempt)
                     attempt += 1
@@ -1188,6 +1240,52 @@ class BrowserManager:
         return [CapturedTrack(mime=plan.mime, index=i, parts=[out], bytes=out.stat().st_size)
                 for i, (plan, out) in enumerate(tracks)]
 
+    async def _peek_manifest(self, page: Page, url: str, headers: dict[str, str]) -> str:
+        """The text at `url` if it's an HLS/DASH playlist, else "". Reads the
+        first 64 KB only, so a big video file isn't downloaded just to look."""
+        try:
+            resp = await page.context.request.get(url, headers={**headers, "Range": "bytes=0-65535"}, timeout=15_000)
+            head = (await resp.body())[:65536] if resp.ok else b""
+            await resp.dispose()
+            if not manifest_kind(head.decode("utf-8", "replace")):
+                return ""
+            if resp.status == 206:  # playlists are small: fetch it whole
+                resp = await page.context.request.get(url, headers=headers, timeout=15_000)
+                head = (await resp.body())[:2_000_000] if resp.ok else b""
+                await resp.dispose()
+            return head.decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    async def _page_sources(self, page: Page) -> bool:
+        """Does any frame name a video in its markup or through its player?"""
+        for frame in page.frames:
+            try:
+                if any(not self.ads.blocks(i["url"], page.url, "media") for i in await frame.evaluate(_PLAYERS_JS) or []):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _click_server(self, page: Page, index: int) -> bool:
+        """Click the index-th server button of the main page or any frame."""
+        n = 0
+        for frame in page.frames:
+            try:
+                count = await frame.evaluate(_SERVERS_JS)
+            except Exception:
+                continue
+            if index < n + count:
+                try:
+                    await frame.locator(f'[data-vg-server="{index - n}"]').first.click(timeout=2000, no_wait_after=True)
+                    log.info("Picked server %d of %s", index + 1, frame.url[:120])
+                    return True
+                except Exception as e:
+                    log.debug("Server button click failed: %s", e)
+                    return False
+            n += count
+        return False
+
     async def _supported_embeds(self, page: Page) -> list[str]:
         """Players embedded from other pages that yt-dlp has an extractor for
         (the outer page may have none), biggest on screen first."""
@@ -1241,20 +1339,16 @@ class BrowserManager:
                 continue
             known.add(url)
             kind = classify(url, None) or {"hls.js": MediaKind.HLS, "dash.js": MediaKind.DASH}.get(player)
-            cand = MediaCandidate(url=url, kind=kind or MediaKind.HLS, headers=headers, from_player=True)
-            try:  # read it as the page would, to tell what it is (and spot DRM)
-                resp = await page.context.request.get(url, headers=headers, timeout=15_000)
-                body = (await resp.body())[:2_000_000] if resp.ok else b""
-                await resp.dispose()
-            except Exception:
-                body = b""
-            text = body.decode("utf-8", "replace")
-            if mk := manifest_kind(text):
-                cand.kind = mk
-                info = inspect_manifest(mk, text, url)
-                cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
-            elif kind is None:
-                cand.kind = MediaKind.FILE
+            if self.ads.blocks(url, page_url, "media"):
+                continue
+            # Only the page's markup said so (no player vouched for it): no ranking bonus.
+            cand = MediaCandidate(url=url, kind=kind or MediaKind.FILE, headers=headers, from_player=player != "page")
+            if kind is not MediaKind.FILE:
+                text = await self._peek_manifest(page, url, headers)
+                if mk := manifest_kind(text):
+                    cand.kind = mk
+                    info = inspect_manifest(mk, text, url)
+                    cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
             out.append(cand)
 
         # Playlists built in memory: saved locally, references made absolute.

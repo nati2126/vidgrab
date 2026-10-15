@@ -51,8 +51,8 @@ def build(page_url: str, title: str | None, user_agent: str | None, media: list[
         url, player = s.get("url") or "", s.get("player") or ""
         if not url.startswith(("http://", "https://")) or ads.blocks(url, page_url, "media"):
             continue
-        kind = classify(url, None) or {"hls.js": MediaKind.HLS, "dash.js": MediaKind.DASH}.get(player, MediaKind.HLS)
-        candidates.append(MediaCandidate(url=url, kind=kind, headers={"Referer": page_url}, from_player=True))
+        kind = classify(url, None) or {"hls.js": MediaKind.HLS, "dash.js": MediaKind.DASH}.get(player, MediaKind.FILE)
+        candidates.append(MediaCandidate(url=url, kind=kind, headers={"Referer": page_url}, from_player=player != "page"))
     for m in media:
         kind = classify(m["url"], m.get("content_type"))
         if kind is None or ads.blocks(m["url"], page_url, "media"):

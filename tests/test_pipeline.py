@@ -6,6 +6,7 @@ import json
 import subprocess
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -281,3 +282,27 @@ async def test_player_in_a_worker_is_followed(settings, media_server):
     assert {s["codec_type"] for s in info["streams"]} == {"video", "audio"}
     assert float(info["format"]["duration"]) == pytest.approx(60, abs=1.5)
     assert max(s.get("height", 0) for s in info["streams"]) == 360  # upgraded from the 240p it played
+
+
+async def test_video_address_written_in_the_page_is_used(settings, media_server):
+    # The player never starts (it waits behind a check), so nothing is ever
+    # requested; the address is in the iframe's markup.
+    result = await run(settings, f"{media_server}/dom_source.html")
+    assert result.method == "browser-file"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(3, abs=0.5)
+
+
+async def test_server_picker_is_clicked_until_a_player_appears(settings, media_server):
+    # No player until a server is chosen; the first one is broken.
+    result = await run(settings, f"{media_server}/servers.html")
+    assert result.method == "browser-file"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(3, abs=0.5)
+
+
+async def test_unreachable_site_fails_fast_and_says_so(settings):
+    from vidgrab.errors import VidgrabError
+
+    t = time.monotonic()
+    with pytest.raises(VidgrabError, match="Couldn't open the page"):
+        await run(settings, "http://127.0.0.1:9/watch/1")  # nothing listens on port 9
+    assert time.monotonic() - t < 30  # not 45 s of loading plus 45 s of waiting

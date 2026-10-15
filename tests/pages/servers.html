@@ -1,0 +1,18 @@
+<!doctype html><title>Pick A Server</title>
+<!-- A server picker: no player until a server is chosen, and the first server
+     is broken. vidgrab has to pick one, give up on it, and pick the next. -->
+<ul id="servers">
+  <li><a href="javascript:void(0)" class="server-btn" data-server="dead">Server 1</a></li>
+  <li><a href="javascript:void(0)" class="server-btn" data-server="ok">Server 2</a></li>
+</ul>
+<a href="/plain.html">Server status page</a>
+<div id="player"></div>
+<script>
+  const targets = { dead: '/no-such-player.html', ok: '/js_video.html' };
+  for (const a of document.querySelectorAll('.server-btn')) {
+    a.addEventListener('click', () => {
+      document.getElementById('player').innerHTML =
+        `<iframe src="${targets[a.dataset.server]}" width="640" height="360"></iframe>`;
+    });
+  }
+</script>

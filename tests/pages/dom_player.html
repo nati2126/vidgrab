@@ -1,0 +1,7 @@
+<!doctype html><title>Gated Player</title>
+<!-- A player that won't start until a visitor gets past a check ("Load video"),
+     like a human-verification overlay. The video's address is in the markup
+     all along, but nothing ever requests it. -->
+<script>HTMLMediaElement.prototype.play = function () { return Promise.reject(new Error('verify first')); };</script>
+<div id="overlay">Load video</div>
+<video preload="none" width="640" height="360"><source src="/clip.mp4" type="video/mp4"></video>
