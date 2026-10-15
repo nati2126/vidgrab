@@ -27,9 +27,19 @@ from typing import Any
 
 from playwright.async_api import BrowserContext, Page, Playwright, Response, async_playwright
 
+from . import follow
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, NoMediaFoundError, VidgrabError
-from .media import AD_HOST_RE, classify, detect_block, inspect_manifest, rank, replay_headers
+from .media import (
+    AD_HOST_RE,
+    classify,
+    detect_block,
+    inspect_manifest,
+    localize_manifest,
+    manifest_kind,
+    rank,
+    replay_headers,
+)
 from .models import JobStatus, MediaCandidate, MediaKind
 
 log = logging.getLogger("vidgrab.browser")
@@ -54,6 +64,122 @@ _INIT_JS = r"""
     };
   }
   document.addEventListener('encrypted', () => send({ type: 'drm', detail: 'encrypted event' }), true);
+
+  // --- playlists the page builds in memory (blob: / data: URLs) ---
+  // They never cross the network, so only the page itself can show them.
+  const isManifest = (t) => /^\ufeff?\s*(#EXTM3U|(<\?xml[^>]*>\s*)?<(\w+:)?MPD\b)/.test(t);
+  const origCreateURL = URL.createObjectURL;
+  URL.createObjectURL = function (obj) {
+    const url = origCreateURL.apply(this, arguments);
+    try {
+      if (obj instanceof Blob && obj.size > 0 && obj.size < 8e6 && !/^(image|video|audio|font)\//.test(obj.type)) {
+        obj.slice(0, 512).text().then((head) => {
+          if (isManifest(head)) return obj.text().then((text) => send({ type: 'manifest', url, text }));
+        }).catch(() => {});
+      }
+    } catch (e) {}
+    return url;
+  };
+  const dataManifest = (u) => {
+    try {
+      if (typeof u !== 'string' || !u.startsWith('data:')) return;
+      const comma = u.indexOf(',');
+      const body = u.slice(5, comma).endsWith(';base64') ? atob(u.slice(comma + 1)) : decodeURIComponent(u.slice(comma + 1));
+      if (isManifest(body.slice(0, 512))) send({ type: 'manifest', url: u.slice(0, 80), text: body });
+    } catch (e) {}
+  };
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, u) { dataManifest(String(u)); return origOpen.apply(this, arguments); };
+  const origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function (input) {
+      dataManifest(typeof input === 'string' ? input : (input && input.url) || '');
+      return origFetch.apply(this, arguments);
+    };
+  }
+
+  // --- ask the player: what are you playing? ---
+  // hls.js, Shaka and dash.js are caught as they load a source (when the page
+  // exposes them as globals); video.js and JW Player are asked at the end.
+  const players = [];
+  Object.defineProperty(window, '__vgPlayers', { value: players });
+  const reportSource = (player, u) => {
+    try { if (typeof u === 'string' && u) send({ type: 'source', player, url: new URL(u, location.href).href }); } catch (e) {}
+  };
+  const whenDefined = (name, hook, obj = window) => {
+    let value = obj[name];
+    if (value) { try { hook(value); } catch (e) {} }
+    try {
+      Object.defineProperty(obj, name, {
+        configurable: true, enumerable: true,
+        get() { return value; },
+        set(v) { value = v; try { hook(v); } catch (e) {} },
+      });
+    } catch (e) {}
+  };
+  whenDefined('Hls', (Hls) => {
+    const proto = Hls && Hls.prototype;
+    if (!proto || !proto.loadSource || proto.__vg) return;
+    proto.__vg = true;
+    const load = proto.loadSource;
+    proto.loadSource = function (u) { players.push({ kind: 'hls.js', p: this }); reportSource('hls.js', u); return load.apply(this, arguments); };
+  });
+  // Shaka's compiled build creates the `shaka` namespace first and adds
+  // `shaka.Player` to it later, so wait for that too.
+  whenDefined('shaka', (shaka) => whenDefined('Player', (Player) => {
+    const proto = Player && Player.prototype;
+    if (!proto || !proto.load || proto.__vg) return;
+    proto.__vg = true;
+    const load = proto.load;
+    proto.load = function (u) { players.push({ kind: 'shaka', p: this }); reportSource('shaka', u); return load.apply(this, arguments); };
+  }, shaka));
+  whenDefined('dashjs', (dashjs) => {
+    if (!dashjs || !dashjs.MediaPlayer || dashjs.__vg) return;
+    dashjs.__vg = true;
+    const factory = dashjs.MediaPlayer;
+    const wrapped = function () {
+      const f = factory.apply(this, arguments);
+      const create = f.create;
+      f.create = function () {
+        const p = create.apply(this, arguments);
+        players.push({ kind: 'dash.js', p });
+        const init = p.initialize, attach = p.attachSource;
+        p.initialize = function (view, u) { reportSource('dash.js', u); return init.apply(this, arguments); };
+        p.attachSource = function (u) { reportSource('dash.js', u); return attach.apply(this, arguments); };
+        return p;
+      };
+      return f;
+    };
+    Object.assign(wrapped, factory);
+    dashjs.MediaPlayer = wrapped;
+  });
+  // Ask every known player for its best rendition (a headless player starts low).
+  Object.defineProperty(window, '__vgTopQuality', { value: () => {
+    let n = 0;
+    for (const { kind, p } of players) {
+      try {
+        if (kind === 'hls.js' && p.levels && p.levels.length) {
+          let best = 0;
+          p.levels.forEach((l, i) => { if ((l.height || l.bitrate || 0) > (p.levels[best].height || p.levels[best].bitrate || 0)) best = i; });
+          p.autoLevelCapping = -1;
+          p.currentLevel = best;
+          n++;
+        } else if (kind === 'shaka' && p.getVariantTracks) {
+          const top = p.getVariantTracks().sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0))[0];
+          if (top) { p.configure({ abr: { enabled: false } }); p.selectVariantTrack(top, true); n++; }
+        } else if (kind === 'dash.js' && p.getBitrateInfoListFor) {
+          const list = p.getBitrateInfoListFor('video');
+          if (list && list.length) {
+            p.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: false } } } });
+            p.setQualityFor('video', list.length - 1);
+            n++;
+          }
+        }
+      } catch (e) {}
+    }
+    return n;
+  } });
+
 
   // --- MediaSource observation / capture ---
   const MS = window.MediaSource || window.ManagedMediaSource;
@@ -116,10 +242,42 @@ _STATE_JS = """
   return {
     t: best.currentTime,
     d: isFinite(best.duration) ? best.duration : null,
+    b: best.buffered.length ? best.buffered.end(best.buffered.length - 1) : 0,
     ended: best.ended,
     paused: best.paused,
     rs: best.readyState,
   };
+}
+"""
+
+# What the page's players say they're playing (hooked ones, plus video.js and
+# JW Player, which keep a registry of their instances).
+_PLAYERS_JS = """
+() => {
+  const out = [];
+  const add = (player, u) => {
+    try { if (typeof u === 'string' && u && !/^(blob|data):/.test(u)) out.push({ player, url: new URL(u, location.href).href }); } catch (e) {}
+  };
+  for (const { kind, p } of (window.__vgPlayers || [])) {
+    try {
+      if (kind === 'hls.js') add(kind, p.url);
+      if (kind === 'shaka') add(kind, p.getAssetUri ? p.getAssetUri() : p.getManifestUri && p.getManifestUri());
+      if (kind === 'dash.js') add(kind, p.getSource && p.getSource());
+    } catch (e) {}
+  }
+  try {
+    if (window.videojs && videojs.getPlayers) {
+      for (const p of Object.values(videojs.getPlayers())) {
+        if (p && p.currentSources) for (const src of p.currentSources()) add('video.js', src.src);
+      }
+    }
+  } catch (e) {}
+  try {
+    const jw = window.jwplayer && window.jwplayer();
+    const item = jw && jw.getPlaylistItem && jw.getPlaylistItem();
+    if (item) { add('jwplayer', item.file); for (const src of item.sources || []) add('jwplayer', src.file); }
+  } catch (e) {}
+  return out;
 }
 """
 
@@ -145,10 +303,17 @@ PLAY_SELECTORS = (
     "[class*='big-play' i]",
 )
 
-SETTLE_SECONDS = 4.0  # keep listening after the first hit; the master playlist may come next
-MSE_GIVE_UP_SECONDS = 12.0  # MSE seen but no manifest: stop sniffing, go to capture
+SETTLE_SECONDS = 4.0  # longest to keep listening after the first hit; the main video may come next
+QUIET_SECONDS = 2.0  # ...but stop once no new stream URL has shown up for this long
+MASTER_SETTLE_SECONDS = 1.5  # already have a master playlist: little better can still show up
+IDLE_CLOSE_SECONDS = 600.0  # free Chrome's memory when no job has used it for this long
+MSE_GIVE_UP_SECONDS = 6.0  # MSE seen but no manifest: go to capture (same page, keeps what it recorded)
 BLOCK_CHECK_AFTER = 6.0  # give challenge pages a moment to auto-resolve before calling it blocked
 CAPTURE_STALL_SECONDS = 60.0
+# Following the bytes is worth it only when this much video is still to play.
+FOLLOW_MIN_REMAINING = 30.0
+FOLLOW_MAX_BODY_BYTES = 64 * 1024 * 1024
+FOLLOW_MAX_HELD_BYTES = 256 * 1024 * 1024
 
 
 @dataclass
@@ -156,6 +321,10 @@ class _PageEvents:
     drm: str | None = None
     mse: dict[str, str] = field(default_factory=dict)
     mse_at: float | None = None
+    # in-memory playlist URL (blob:, or the start of a data: URL) -> its text
+    manifests: dict[str, str] = field(default_factory=dict)
+    # (player, url) the page's player said it loaded
+    sources: list[tuple[str, str]] = field(default_factory=list)
 
     def handle(self, ev: dict[str, Any]) -> None:
         kind = ev.get("type")
@@ -165,6 +334,14 @@ class _PageEvents:
         elif kind == "mse":
             self.mse[ev["id"]] = ev.get("mime", "")
             self.mse_at = self.mse_at or time.monotonic()
+        elif kind == "manifest" and isinstance(ev.get("text"), str) and len(self.manifests) < 50:
+            self.manifests[str(ev.get("url"))] = ev["text"]
+            log.info("Playlist built in memory: %s (%d chars)", str(ev.get("url"))[:60], len(ev["text"]))
+        elif kind == "source" and isinstance(ev.get("url"), str):
+            entry = (str(ev.get("player")), ev["url"])
+            if entry not in self.sources:
+                self.sources.append(entry)
+                log.info("Player %s loaded %s", entry[0], entry[1][:200])
 
 
 @dataclass
@@ -177,6 +354,9 @@ class SniffResult:
     mse: bool
     # Bot check / login wall shown instead of the page, if recognised.
     blocked: str | None = None
+    # The page, still open and recording, when all it has is a MediaSource
+    # player: capture continues on it. The receiver must close it.
+    session: PageSession | None = None
 
 
 @dataclass
@@ -203,10 +383,124 @@ class CaptureResult:
     title: str | None
     complete: bool
     duration: float | None
+    # Set when capture stopped early because the source of every track was
+    # worked out (follow the bytes): download these instead.
+    plans: list[follow.TrackPlan] | None = None
 
 
 def _is_init_segment(data: bytes) -> bool:
     return data[4:8] == b"ftyp" or data[:4] == b"\x1a\x45\xdf\xa3"
+
+
+class _Recorder:
+    """What a page's player appended, per SourceBuffer (written to disk as it
+    arrives), plus, to follow the bytes, the responses the page received."""
+
+    def __init__(self, work_dir: Path, events: _PageEvents, *, follow_bytes: bool) -> None:
+        self.work_dir = work_dir
+        self.events = events
+        self.follow_bytes = follow_bytes
+        self.tracks: dict[str, CapturedTrack] = {}
+        self.bodies: list[follow.Body] = []
+        self.appends: dict[str, list[follow.Append]] = {}
+        self.hits: dict[int, follow.Hit] = {}
+        self.pending: set[asyncio.Task] = set()
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(t.bytes for t in self.tracks.values())
+
+    def on_chunk(self, _src: Any, sb_id: str, mime: str, b64: str) -> None:
+        data = base64.b64decode(b64)
+        tr = self.tracks.get(sb_id)
+        if tr is None:
+            tr = self.tracks[sb_id] = CapturedTrack(mime=mime, index=len(self.tracks))
+        init = _is_init_segment(data)
+        if init:
+            if tr._init == data:
+                return  # same init re-appended (seek / discontinuity): skip
+            # New init = new rendition (ABR quality switch). Start a new part
+            # so each part is a self-consistent stream; parts are joined later.
+            if tr._fh:
+                tr._fh.close()
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            ext = "webm" if tr.is_webm else "mp4"
+            path = self.work_dir / f"track{tr.index}-part{len(tr.parts):03d}.{ext}"
+            tr.parts.append(path)
+            tr._fh = open(path, "wb")
+            tr._init = data
+        if tr._fh is None:
+            return  # media data before any init segment is unusable
+        tr._fh.write(data)
+        tr.bytes += len(data)
+        if self.follow_bytes:
+            self.appends.setdefault(sb_id, []).append(follow.Append.of(sb_id, mime, data, init))
+
+    def on_response(self, resp: Response) -> None:
+        task = asyncio.ensure_future(self._keep_body(resp))
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
+
+    async def _keep_body(self, resp: Response) -> None:
+        try:
+            if resp.request.resource_type not in ("xhr", "fetch") or resp.status not in (200, 206):
+                return
+            if (cl := resp.headers.get("content-length")) and cl.isdigit() and int(cl) > FOLLOW_MAX_BODY_BYTES:
+                return
+            data = await resp.body()
+            req_headers = await resp.request.all_headers()
+            rng = req_headers.get("range", "")
+            start = int(rng[6:].split("-", 1)[0]) if rng.startswith("bytes=") and rng[6:7].isdigit() else None
+            total = None
+            if resp.status == 206 and (cr := resp.headers.get("content-range")) and "/" in cr:
+                t = cr.rsplit("/", 1)[1]
+                total = int(t) if t.isdigit() else None
+            if resp.status == 200:
+                start, total = (0, len(data)) if start is None else (start, total)
+            self.bodies.append(follow.Body(resp.url, replay_headers(req_headers), data, start, total))
+            held = sum(len(b.data) for b in self.bodies)
+            while held > FOLLOW_MAX_HELD_BYTES and len(self.bodies) > 1:
+                held -= len(self.bodies.pop(0).data)
+        except Exception as e:
+            log.debug("follow: couldn't keep response body: %s", e)
+
+    def try_plan(self, state: dict | None) -> list[follow.TrackPlan] | None:
+        for a in (a for lst in self.appends.values() for a in lst):
+            if id(a) not in self.hits and (h := follow.locate(a, self.bodies)):
+                self.hits[id(a)] = h
+        if not self.appends or len(self.appends) < len(self.events.mse):
+            return None  # a SourceBuffer hasn't received data yet
+        plans = []
+        for lst in self.appends.values():
+            plan = follow.plan_track(lst, self.hits)
+            if plan is None:
+                return None
+            if isinstance(plan.source, follow.NumberedPlan) and state and state.get("b") and state.get("d"):
+                # pieces so far cover `b` seconds: scale up for a progress estimate
+                plan.expected_pieces = round(plan.pieces_seen * state["d"] / state["b"])
+            plans.append(plan)
+        return plans
+
+    def close(self) -> None:
+        for task in self.pending:
+            task.cancel()
+        for tr in self.tracks.values():
+            if tr._fh:
+                tr._fh.close()
+                tr._fh = None
+
+
+@dataclass
+class PageSession:
+    """An open page that's recording its player (see BrowserManager.sniff)."""
+
+    page: Page
+    events: _PageEvents
+    recorder: _Recorder
+
+    async def close(self) -> None:
+        await _safe_close(self.page)
+        self.recorder.close()
 
 
 class BrowserManager:
@@ -222,6 +516,9 @@ class BrowserManager:
         self._lock = asyncio.Lock()
         self._job_pages = 0
         self._temp_profile: Path | None = None
+        self._closed = False
+        self._last_used = time.monotonic()
+        self._reaper: asyncio.Task | None = None
         self.login_open = False
 
     async def _launch(self, user_agent: str | None, *, headless: bool | None = None) -> BrowserContext:
@@ -251,6 +548,9 @@ class BrowserManager:
             user_agent=user_agent,
             viewport={"width": 1366, "height": 800},
             accept_downloads=False,
+            # A service worker can answer the page's requests itself, and then
+            # they never show up in network events: the stream would go unseen.
+            service_workers="block",
             args=[
                 "--autoplay-policy=no-user-gesture-required",
                 "--mute-audio",
@@ -261,29 +561,73 @@ class BrowserManager:
 
     async def context(self) -> BrowserContext:
         async with self._lock:
+            self._last_used = time.monotonic()
             if self._ctx is not None:
                 return self._ctx
+            if self._closed:
+                raise VidgrabError("The browser has been shut down.")
+            started = time.monotonic()
             self._pw = self._pw or await async_playwright().start()
-            ctx = await self._launch(None)
             # Headless Chrome advertises itself as "HeadlessChrome" in its UA,
-            # which many sites block. Relaunch with the plain Chrome UA.
-            ua = await self._probe_ua(ctx)
-            if ua and "HeadlessChrome" in ua:
+            # which many sites block, so it runs with the plain Chrome UA. That
+            # UA is saved: launching with it straight away saves a second launch.
+            ua_file = self.settings.data_dir / "browser-ua.txt"
+            try:
+                saved = ua_file.read_text(encoding="utf-8").strip() or None
+            except OSError:
+                saved = None
+            ctx = await self._launch(saved)
+            real = await self._real_ua(ctx)
+            want = real.replace("HeadlessChrome", "Chrome") if real else saved
+            if want and want != (saved or real):  # first run, or Chrome updated since
                 await ctx.close()
-                ctx = await self._launch(ua.replace("HeadlessChrome", "Chrome"))
+                ctx = await self._launch(want)
+            if want and want != saved:
+                try:
+                    ua_file.write_text(want, encoding="utf-8")
+                except OSError:
+                    pass
             await ctx.route(AD_HOST_RE, lambda route: route.abort())
             ctx.on("close", lambda _: self._forget(ctx))
             self._ctx = ctx
-            log.info("Browser started (channel=%s, headless=%s)", self.settings.browser_channel or "chromium", self.settings.headless)
+            if self._reaper is None or self._reaper.done():
+                self._reaper = asyncio.ensure_future(self._close_when_idle())
+            log.info("Browser started in %.1fs (channel=%s, headless=%s)", time.monotonic() - started,
+                     self.settings.browser_channel or "chromium", self.settings.headless)
             return ctx
 
     @staticmethod
-    async def _probe_ua(ctx: BrowserContext) -> str | None:
+    async def _real_ua(ctx: BrowserContext) -> str | None:
+        """The browser's own UA, whatever UA override the context runs with."""
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         try:
-            return await page.evaluate("navigator.userAgent")
+            cdp = await ctx.new_cdp_session(page)
+            return (await cdp.send("Browser.getVersion")).get("userAgent")
+        except Exception as e:
+            log.debug("Browser.getVersion failed: %s", e)
+            return await _eval_quiet(page, "navigator.userAgent")
         finally:
             await page.close()
+
+    async def warm_up(self) -> None:
+        """Start the browser now, so a job that ends up needing it doesn't wait for the launch."""
+        try:
+            await self.context()
+        except Exception as e:
+            log.debug("Browser warm-up failed: %s", e)
+
+    async def _close_when_idle(self) -> None:
+        while not self._closed:
+            await asyncio.sleep(30)
+            if self._ctx is None or self._job_pages or self.login_open:
+                continue
+            if time.monotonic() - self._last_used < IDLE_CLOSE_SECONDS:
+                continue
+            async with self._lock:
+                if self._ctx is not None and not self._job_pages and not self.login_open:
+                    ctx, self._ctx = self._ctx, None
+                    log.info("Closing the idle browser")
+                    await _safe_close_ctx(ctx)
 
     def _forget(self, ctx: BrowserContext) -> None:
         if self._ctx is ctx:
@@ -291,6 +635,9 @@ class BrowserManager:
             log.warning("Browser context closed; it will be relaunched on next use")
 
     async def close(self) -> None:
+        self._closed = True
+        if self._reaper:
+            self._reaper.cancel()
         async with self._lock:
             if self._ctx is not None:
                 ctx, self._ctx = self._ctx, None
@@ -361,6 +708,7 @@ class BrowserManager:
 
     def _page_closed(self) -> None:
         self._job_pages = max(0, self._job_pages - 1)
+        self._last_used = time.monotonic()
 
     async def _goto(self, page: Page, url: str) -> None:
         try:
@@ -404,8 +752,24 @@ class BrowserManager:
             except Exception:
                 pass
 
-    async def sniff(self, url: str, *, cancel: threading.Event) -> SniffResult:
+    async def _open_session(self, work_dir: Path, *, follow_bytes: bool) -> PageSession:
+        """A page that records what its player appends from the very first byte
+        (and, to follow the bytes, what it downloads)."""
         events = _PageEvents()
+        rec = _Recorder(work_dir, events, follow_bytes=follow_bytes)
+        page = await self._new_page(events, capture=True)
+        await page.expose_binding("__vgChunk", rec.on_chunk)
+        if follow_bytes:
+            page.on("response", rec.on_response)
+        return PageSession(page, events, rec)
+
+    async def sniff(self, url: str, *, cancel: threading.Event, record_to: Path | None = None) -> SniffResult:
+        """Load the page and record every manifest / media-file response.
+
+        With `record_to`, the page also records its player from the start. If
+        all it has is a MediaSource player (nothing to hand to yt-dlp), the page
+        stays open and is returned as `session`, so capture continues on it
+        instead of loading the page a second time."""
         found: list[MediaCandidate] = []
         segments: set[str] = set()
         pending: set[asyncio.Task] = set()
@@ -446,14 +810,23 @@ class BrowserManager:
             pending.add(task)
             task.add_done_callback(pending.discard)
 
-        page = await self._new_page(events, capture=False)
+        session: PageSession | None = None
+        if record_to is not None:
+            session = await self._open_session(record_to, follow_bytes=True)
+            page, events = session.page, session.events
+        else:
+            events = _PageEvents()
+            page = await self._new_page(events, capture=False)
         page.on("response", track)
+        keep = False
         try:
             await self._goto(page, url)
             loop = asyncio.get_running_loop()
             start = loop.time()
             deadline = start + self.settings.browser_timeout
             first_hit: float | None = None
+            last_new = 0.0
+            seen_urls: set[str] = set()
             last_block_check = 0.0
             attempt = 0
             while loop.time() < deadline:
@@ -462,9 +835,14 @@ class BrowserManager:
                 if events.drm or any(c.drm for c in found):
                     break
                 now = loop.time()
-                if found:
+                urls = {c.url for c in found} | set(events.manifests) | {u for _, u in events.sources}
+                if urls:
                     first_hit = first_hit or now
-                    if now - first_hit >= SETTLE_SECONDS:
+                    if len(urls) != len(seen_urls):
+                        seen_urls, last_new = urls, now  # (range requests repeat a URL; not "new")
+                    has_master = any(c.is_master and not c.live for c in found)
+                    if (now - first_hit >= (MASTER_SETTLE_SECONDS if has_master else SETTLE_SECONDS)
+                            or now - last_new >= QUIET_SECONDS):
                         break
                 elif events.mse_at and time.monotonic() - events.mse_at > MSE_GIVE_UP_SECONDS:
                     break
@@ -474,7 +852,7 @@ class BrowserManager:
                     if detect_block(await _eval_quiet(page, "document.title"),
                                     await _eval_quiet(page, "document.body ? document.body.innerText : ''")):
                         break
-                if not found and attempt < 5 and now - start >= 1.5 * attempt:
+                if not urls and attempt < 5 and now - start >= 1.5 * attempt:
                     await self._nudge(page, attempt)
                     attempt += 1
                 await asyncio.sleep(0.5)
@@ -483,15 +861,22 @@ class BrowserManager:
                 await asyncio.wait(pending, timeout=5)
             title = await _eval_quiet(page, _TITLE_JS)
             ua = await _eval_quiet(page, "navigator.userAgent")
+            found += await self._page_candidates(
+                page, events, found, ua, (record_to.parent if record_to else self.settings.tmp_dir) / "manifests")
             cookies = await page.context.cookies()
             blocked = None
             if not found:
                 blocked = detect_block(await _eval_quiet(page, "document.title"),
                                        await _eval_quiet(page, "document.body ? document.body.innerText : ''"))
+            drm = events.drm or next((f"protected manifest {c.url[:120]}" for c in found if c.drm), None)
+            keep = session is not None and bool(events.mse) and not found and not drm and not blocked
         finally:
-            await _safe_close(page)
+            if not keep:
+                if session:
+                    await session.close()
+                else:
+                    await _safe_close(page)
 
-        drm = events.drm or next((f"protected manifest {c.url[:120]}" for c in found if c.drm), None)
         return SniffResult(
             candidates=rank(found, segments),
             cookies=cookies,
@@ -500,47 +885,39 @@ class BrowserManager:
             drm=drm,
             mse=bool(events.mse),
             blocked=blocked,
+            session=session if keep else None,
         )
 
-    async def capture(self, url: str, work_dir: Path, *, cancel: threading.Event, report: Report) -> CaptureResult:
-        """Play the video and write every byte the player appends to MSE buffers."""
+    async def capture(
+        self, url: str, work_dir: Path, *, cancel: threading.Event, report: Report, follow_bytes: bool = True,
+        session: PageSession | None = None,
+    ) -> CaptureResult:
+        """Play the video and write every byte the player appends to MSE buffers.
+
+        With `follow_bytes`, also match those bytes against the page's network
+        responses; once every track's source is clear, stop and return plans.
+        `session` continues on a page sniff() left open (already recording)."""
         work_dir.mkdir(parents=True, exist_ok=True)
-        events = _PageEvents()
-        tracks: dict[str, CapturedTrack] = {}
-
-        def on_chunk(_src: Any, sb_id: str, mime: str, b64: str) -> None:
-            data = base64.b64decode(b64)
-            tr = tracks.get(sb_id)
-            if tr is None:
-                tr = tracks[sb_id] = CapturedTrack(mime=mime, index=len(tracks))
-            if _is_init_segment(data):
-                if tr._init == data:
-                    return  # same init re-appended (seek / discontinuity): skip
-                # New init = new rendition (ABR quality switch). Start a new part
-                # so each part is a self-consistent stream; parts are joined later.
-                if tr._fh:
-                    tr._fh.close()
-                ext = "webm" if tr.is_webm else "mp4"
-                path = work_dir / f"track{tr.index}-part{len(tr.parts):03d}.{ext}"
-                tr.parts.append(path)
-                tr._fh = open(path, "wb")
-                tr._init = data
-            if tr._fh is None:
-                return  # media data before any init segment is unusable
-            tr._fh.write(data)
-            tr.bytes += len(data)
-
-        page = await self._new_page(events, capture=True)
-        await page.expose_binding("__vgChunk", on_chunk)
+        if session is None:
+            session = await self._open_session(work_dir, follow_bytes=follow_bytes)
+            fresh = True
+        else:
+            fresh = False
+            log.info("Capture continues on the sniffing page (no reload)")
+        page, events, rec = session.page, session.events, session.recorder
+        follow_bytes = follow_bytes and rec.follow_bytes
         complete = False
         duration = None
         title = None
+        plans: list[follow.TrackPlan] | None = None
         try:
-            await self._goto(page, url)
+            if fresh:
+                await self._goto(page, url)
             loop = asyncio.get_running_loop()
             start = loop.time()
             last_bytes, last_change = 0, start
             attempt = 0
+            asked_top = False
             while True:
                 if cancel.is_set():
                     raise JobCancelled()
@@ -548,7 +925,11 @@ class BrowserManager:
                     raise DRMProtectedError(events.drm)
                 now = loop.time()
                 state = await self._playback_state(page)
-                total = sum(t.bytes for t in tracks.values())
+                if state and not asked_top:
+                    asked_top = True
+                    if switched := await self._top_quality(page):
+                        log.info("Asked %d player(s) for their best rendition", switched)
+                total = rec.total_bytes
                 if total != last_bytes:
                     last_bytes, last_change = total, now
 
@@ -564,7 +945,12 @@ class BrowserManager:
                     if state["ended"] or (state["d"] and state["t"] >= state["d"] - 0.5):
                         complete = True
                         break
-                if not tracks:
+                    if (follow_bytes and state["d"] and state["d"] - state["t"] > FOLLOW_MIN_REMAINING
+                            and (not fresh or now - start > 3) and (plans := rec.try_plan(state))):
+                        log.info("follow: sources found for %d track(s) at %.0fs of %.0fs; stopping capture",
+                                 len(plans), state["t"], state["d"])
+                        break
+                if not rec.tracks:
                     if now - start > self.settings.browser_timeout:
                         raise NoMediaFoundError("The player never started streaming media.")
                     if attempt < 5 and now - start >= 2 * attempt:
@@ -579,16 +965,138 @@ class BrowserManager:
                 await asyncio.sleep(1.0)
             title = await _eval_quiet(page, _TITLE_JS)
         finally:
-            await _safe_close(page)
-            for tr in tracks.values():
-                if tr._fh:
-                    tr._fh.close()
-                    tr._fh = None
+            await session.close()
 
-        usable = [t for t in tracks.values() if t.parts and t.bytes > 0]
-        if not usable:
+        usable = [t for t in rec.tracks.values() if t.parts and t.bytes > 0]
+        if not usable and not plans:
             raise NoMediaFoundError("Captured no media data from the player.")
-        return CaptureResult(tracks=usable, title=(title or "").strip() or None, complete=complete, duration=duration)
+        return CaptureResult(tracks=usable, title=(title or "").strip() or None, complete=complete,
+                             duration=duration, plans=plans)
+
+    async def fetch_plans(
+        self, plans: list[follow.TrackPlan], work_dir: Path, *, cancel: threading.Event, report: Report,
+        connections: int = 8, max_height: int | None = None,
+    ) -> list[CapturedTrack]:
+        """Download what follow-the-bytes worked out, with the browser's cookies,
+        in the best rendition on offer (up to `max_height`): a headless player
+        usually starts low. Raises follow.PlanFailed if the plan doesn't hold up."""
+        work_dir.mkdir(parents=True, exist_ok=True)
+        ctx = await self.context()
+        self._last_used = time.monotonic()
+
+        async def get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+            resp = await ctx.request.get(url, headers=headers, timeout=60_000, max_redirects=5)
+            try:
+                return resp.status, await resp.body()
+            finally:
+                await resp.dispose()
+
+        upgraded = []
+        for plan in plans:
+            better, height = await follow.upgrade(plan, get, max_height=max_height)
+            if height:
+                log.info("follow: switching to %dp (the player picked %dp)", height, plan.height or 0)
+                report(message=f"Found {height}p, better than the {plan.height}p the player picked")
+            upgraded.append(better)
+        plans = upgraded
+
+        done = [0.0] * len(plans)
+        written = [0] * len(plans)
+
+        def progress(i: int, plan: follow.TrackPlan):
+            def on_progress(pieces: int, nbytes: int) -> None:
+                src = plan.source
+                if isinstance(src, follow.RangedPlan):
+                    done[i] = nbytes / src.size
+                elif plan.expected_pieces:
+                    done[i] = min(0.99, pieces / plan.expected_pieces)
+                written[i] = nbytes
+                report(status=JobStatus.DOWNLOADING, progress=sum(done) / len(done), downloaded_bytes=sum(written),
+                       message=f"Downloading the stream's pieces directly ({sum(written) >> 20} MB)")
+            return on_progress
+
+        per_track = max(2, connections // len(plans))
+        outs = []
+        for i, plan in enumerate(plans):
+            ext = "webm" if plan.is_webm else "mp4"
+            outs.append(work_dir / f"track{i}.{ext}")
+        await asyncio.gather(*(
+            follow.download_plan(plan, out, get, connections=per_track, cancel=cancel, on_progress=progress(i, plan))
+            for i, (plan, out) in enumerate(zip(plans, outs))
+        ))
+        return [CapturedTrack(mime=plan.mime, index=i, parts=[out], bytes=out.stat().st_size)
+                for i, (plan, out) in enumerate(zip(plans, outs))]
+
+    async def _top_quality(self, page: Page) -> int:
+        n = 0
+        for frame in page.frames:
+            try:
+                n += await frame.evaluate("window.__vgTopQuality ? window.__vgTopQuality() : 0")
+            except Exception:
+                pass
+        return n
+
+    async def _page_candidates(
+        self, page: Page, events: _PageEvents, found: list[MediaCandidate], ua: str | None, out_dir: Path,
+    ) -> list[MediaCandidate]:
+        """Candidates the network didn't show: sources the page's players
+        reported, and playlists the page built in memory (saved to disk)."""
+        for frame in page.frames:
+            try:
+                for item in await frame.evaluate(_PLAYERS_JS) or []:
+                    entry = (item["player"], item["url"])
+                    if entry not in events.sources:
+                        events.sources.append(entry)
+            except Exception:
+                continue
+        page_url = page.url
+        headers = {"Referer": page_url, **({"User-Agent": ua} if ua else {})}
+        out: list[MediaCandidate] = []
+
+        # Sources from players, unless the network already showed them.
+        known = {c.url for c in found}
+        for player, url in events.sources:
+            if url in known or not url.startswith(("http://", "https://")):
+                continue
+            known.add(url)
+            kind = classify(url, None) or {"hls.js": MediaKind.HLS, "dash.js": MediaKind.DASH}.get(player)
+            cand = MediaCandidate(url=url, kind=kind or MediaKind.HLS, headers=headers, from_player=True)
+            try:  # read it as the page would, to tell what it is (and spot DRM)
+                resp = await page.context.request.get(url, headers=headers, timeout=15_000)
+                body = (await resp.body())[:2_000_000] if resp.ok else b""
+                await resp.dispose()
+            except Exception:
+                body = b""
+            text = body.decode("utf-8", "replace")
+            if mk := manifest_kind(text):
+                cand.kind = mk
+                info = inspect_manifest(mk, text, url)
+                cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
+            elif kind is None:
+                cand.kind = MediaKind.FILE
+            out.append(cand)
+
+        # Playlists built in memory: saved locally, references made absolute.
+        if events.manifests:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            items = list(events.manifests.items())
+            paths: dict[str, Path] = {}
+            for i, (mem_url, text) in enumerate(items):
+                if kind := manifest_kind(text):
+                    paths[mem_url] = out_dir / f"playlist{i}.{'m3u8' if kind is MediaKind.HLS else 'mpd'}"
+            local = {u: path.as_uri() for u, path in paths.items()}
+            for i, (mem_url, text) in enumerate(items):
+                if mem_url not in local or (kind := manifest_kind(text)) is None:
+                    continue
+                fixed = localize_manifest(kind, text, page_url, local)
+                if fixed is None:
+                    log.info("Skipping in-memory playlist %s: it points at something other than http(s)", mem_url[:60])
+                    continue
+                paths[mem_url].write_text(fixed, encoding="utf-8")
+                info = inspect_manifest(kind, fixed, page_url)
+                out.append(MediaCandidate(url=local[mem_url], kind=kind, headers=headers, is_master=info.is_master,
+                                          drm=info.drm, live=info.live, from_player=True))
+        return out
 
     async def _playback_state(self, page: Page) -> dict | None:
         best = None

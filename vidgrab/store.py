@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
+CREATE TABLE IF NOT EXISTS sites (
+    site TEXT PRIMARY KEY,
+    updated_at REAL NOT NULL,
+    data TEXT NOT NULL
+);
 """
 
 
@@ -56,6 +61,31 @@ class JobStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
         return cur.rowcount > 0
+
+    # ---- per-site memory (see sites.py) ----------------------------------
+
+    def get_site(self, site: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT data FROM sites WHERE site = ?", (site,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_site(self, site: str, data: dict) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sites (site, updated_at, data) VALUES (?, ?, ?) "
+                "ON CONFLICT(site) DO UPDATE SET updated_at=excluded.updated_at, data=excluded.data",
+                (site, data.get("updated_at", 0.0), json.dumps(data)),
+            )
+
+    def delete_site(self, site: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM sites WHERE site = ?", (site,))
+        return cur.rowcount > 0
+
+    def list_sites(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT data FROM sites ORDER BY updated_at DESC").fetchall()
+        return [json.loads(r[0]) for r in rows]
 
     def requeue_interrupted(self) -> list[Job]:
         """Jobs that were mid-flight when the process died go back in the queue,

@@ -18,14 +18,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import capture as capture_mod
-from . import engine
+from . import engine, follow
 from .browser import BrowserManager
 from .capture import Capture
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, NoMediaFoundError, VidgrabError
-from .media import needs_login, safe_filename, to_netscape_cookies
+from .media import classify, needs_login, safe_filename, to_netscape_cookies
 from .models import Job, JobStatus
-from .remux import mux_capture
+from .remux import FFmpegError, media_duration, mux_capture
+from .sites import SiteMemory, SiteRecord, Trace
 
 log = logging.getLogger("vidgrab.pipeline")
 
@@ -42,6 +43,8 @@ class JobContext:
     report: Callable[..., None]
     # What the browser extension saw in the user's own tab, if it sent this job.
     capture: Capture | None = None
+    # Per-site memory of what worked; None disables it (e.g. one-off CLI runs).
+    sites: SiteMemory | None = None
 
 
 @dataclass
@@ -51,12 +54,13 @@ class PipelineResult:
     title: str | None
     # A playlist/channel: {"url", "title"} per video, queued as separate jobs.
     entries: list[dict] = field(default_factory=list)
+    impersonated: bool = False
 
     @classmethod
     def from_download(cls, res: engine.DownloadResult, method: str, title: str | None = None) -> PipelineResult:
         if res.entries:
-            return cls([], "playlist", res.title or title, res.entries)
-        return cls(res.files, method, res.title or title)
+            return cls([], "playlist", res.title or title, res.entries, res.impersonated)
+        return cls(res.files, method, res.title or title, impersonated=res.impersonated)
 
 
 async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineResult | None:
@@ -102,12 +106,151 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
         cookiefile.unlink(missing_ok=True)
 
 
+def _likely_needs_browser(url: str) -> bool:
+    """Not a direct media link, and no yt-dlp extractor made for the site:
+    yt-dlp's generic scan often finds nothing on such pages."""
+    return classify(url, None) is None and not engine.has_site_extractor(url)
+
+
+_background: set[asyncio.Task] = set()  # strong refs, so pending tasks aren't garbage-collected
+
+
+async def _warm_browser_if_needed(ctx: JobContext) -> None:
+    try:
+        if await asyncio.to_thread(_likely_needs_browser, ctx.job.url):
+            await ctx.browser.warm_up()
+    except Exception as e:
+        log.debug("Browser warm-up skipped: %s", e)
+
+
+async def _capture(ctx: JobContext, title: str | None, session=None) -> PipelineResult:
+    """Play the video and record what the player appends. If the player's
+    sources can be worked out along the way (follow the bytes), stop and
+    download them directly; if that doesn't hold up, record in real time."""
+    job, s = ctx.job, ctx.settings
+    work_dir = s.tmp_dir / job.id
+    ffmpeg = s.ffmpeg
+    if not ffmpeg:
+        if session:
+            await session.close()
+        raise VidgrabError("ffmpeg is required for stream capture but wasn't found on PATH")
+    ctx.report(message="Capturing stream from the player (runs at playback speed)", progress=0.0)
+    cap = await ctx.browser.capture(job.url, work_dir / "capture", cancel=ctx.cancel, report=ctx.report,
+                                    session=session)
+    title = cap.title or title
+    if cap.plans:
+        try:
+            return await _follow_the_bytes(ctx, cap, ffmpeg, title)
+        except (follow.PlanFailed, FFmpegError) as e:
+            _check(ctx.cancel)
+            log.info("Following the bytes failed on %s: %s", job.url, e)
+            ctx.report(status=JobStatus.RESOLVING, progress=0.0,
+                       message="Couldn't fetch the stream's pieces directly; capturing at playback speed instead")
+            cap = await ctx.browser.capture(job.url, work_dir / "capture-rt", cancel=ctx.cancel, report=ctx.report,
+                                            follow_bytes=False)
+            title = cap.title or title
+    ctx.report(status=JobStatus.PROCESSING, message="Muxing captured stream", speed=None, eta=None)
+    stem = s.download_dir / f"{safe_filename(title, escape=False)} [{job.id[:8]}]"
+    out = await mux_capture(ffmpeg, cap.tracks, work_dir, stem, ctx.cancel)
+    method = "mse-capture" if cap.complete else "mse-capture (incomplete: player stopped early)"
+    return PipelineResult([out], method, title)
+
+
+async def _follow_the_bytes(ctx: JobContext, cap, ffmpeg: str, title: str | None) -> PipelineResult:
+    job, s = ctx.job, ctx.settings
+    work_dir = s.tmp_dir / job.id / "follow"
+    ctx.report(status=JobStatus.DOWNLOADING, progress=0.0,
+               message="Found where the player's data comes from; downloading it directly")
+    q = job.options.quality
+    tracks = await ctx.browser.fetch_plans(cap.plans, work_dir, cancel=ctx.cancel, report=ctx.report,
+                                           connections=s.connections, max_height=int(q) if q.isdigit() else None)
+    _check(ctx.cancel)
+    ctx.report(status=JobStatus.PROCESSING, message="Muxing downloaded stream", speed=None, eta=None)
+    stem = s.download_dir / f"{safe_filename(title, escape=False)} [{job.id[:8]}]"
+    out = await mux_capture(ffmpeg, tracks, work_dir, stem, ctx.cancel)
+    if cap.duration:
+        got = await media_duration(ffmpeg, out)
+        if got is None or got < 0.9 * cap.duration:
+            out.unlink(missing_ok=True)
+            raise follow.PlanFailed(f"got {got or 0:.0f}s of a {cap.duration:.0f}s video")
+    return PipelineResult([out], "follow-the-bytes", title)
+
+
 def _check(cancel: threading.Event) -> None:
     if cancel.is_set():
         raise JobCancelled()
 
 
 async def run_pipeline(ctx: JobContext) -> PipelineResult:
+    """Resolve and download one job, using and updating per-site memory."""
+    trace = Trace()
+    mem = ctx.sites.recall(ctx.job.url) if ctx.sites else None
+    try:
+        result = await _resolve(ctx, mem, trace)
+    except (JobCancelled, asyncio.CancelledError, DRMProtectedError, LoginRequiredError):
+        raise
+    except VidgrabError:
+        if ctx.sites and trace.used_memory:
+            ctx.sites.unlearn(ctx.job.url)  # what worked before didn't this time
+        raise
+    if ctx.sites:
+        trace.impersonated = result.impersonated
+        ctx.sites.learn(ctx.job.url, result.method, trace)
+    return result
+
+
+async def _ytdlp_stage(ctx: JobContext, ytdlp, errors: list[str], trace: Trace, *,
+                       signed_in_first: bool, impersonate: bool) -> tuple[PipelineResult | None, str | None]:
+    """yt-dlp on the page, plain and with the browser profile's session.
+    Returns (result, None) on success, else (None, a sign-in hint or None)."""
+    job = ctx.job
+    work_dir = ctx.settings.tmp_dir / job.id
+
+    async def signed_in() -> PipelineResult | None:
+        cookies = await ctx.browser.site_cookies(job.url)
+        if not cookies:
+            return None
+        ctx.report(status=JobStatus.RESOLVING, message="Trying yt-dlp with your signed-in browser session")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        cookiefile = work_dir / "cookies.txt"
+        cookiefile.write_text(to_netscape_cookies(cookies), encoding="utf-8")
+        try:
+            res = await ytdlp(job.url, cookiefile=cookiefile, impersonate=impersonate)
+            return PipelineResult.from_download(res, "yt-dlp (signed in)")
+        except engine.YtdlpFailed as e:
+            log.info("yt-dlp with profile cookies failed: %s", e)
+            errors.append(f"yt-dlp with session: {e}")
+            return None
+        finally:
+            cookiefile.unlink(missing_ok=True)
+
+    if signed_in_first:
+        if result := await signed_in():
+            return result, None
+        _check(ctx.cancel)
+
+    ctx.report(status=JobStatus.RESOLVING, message="Trying yt-dlp extractors", progress=None)
+    try:
+        return PipelineResult.from_download(await ytdlp(job.url, impersonate=impersonate), "yt-dlp"), None
+    except engine.YtdlpUnsupported as e:
+        log.info("yt-dlp has no extractor for %s: %s", job.url, e)
+        errors.append(f"yt-dlp: {e}")
+        trace.ytdlp_failed = True
+        return None, None
+    except engine.YtdlpFailed as e:
+        log.info("yt-dlp failed on %s: %s", job.url, e)
+        errors.append(f"yt-dlp: {e}")
+        trace.ytdlp_failed = True
+        login_hint = "yt-dlp: " + str(e)[:160] if needs_login(str(e)) else None
+        # The extractor exists but failed: retry with the session from
+        # vidgrab's browser profile (what "Sign in" saves).
+        _check(ctx.cancel)
+        if not signed_in_first and (result := await signed_in()):
+            return result, None
+        return None, login_hint
+
+
+async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> PipelineResult:
     job, s = ctx.job, ctx.settings
     errors: list[str] = []
     work_dir = s.tmp_dir / job.id
@@ -135,40 +278,45 @@ async def run_pipeline(ctx: JobContext) -> PipelineResult:
             return result
         _check(ctx.cancel)
 
-    # 1. yt-dlp directly on the page
-    ctx.report(status=JobStatus.RESOLVING, message="Trying yt-dlp extractors", progress=None)
-    try:
-        return PipelineResult.from_download(await ytdlp(job.url), "yt-dlp")
-    except engine.YtdlpUnsupported as e:
-        log.info("yt-dlp has no extractor for %s: %s", job.url, e)
-        errors.append(f"yt-dlp: {e}")
-    except engine.YtdlpFailed as e:
-        log.info("yt-dlp failed on %s: %s", job.url, e)
-        errors.append(f"yt-dlp: {e}")
-        if needs_login(str(e)):
-            login_hint = "yt-dlp: " + str(e)[:160]
-        # 1b. the extractor exists but failed: retry with the session from
-        # vidgrab's browser profile (what "Sign in" saves).
-        _check(ctx.cancel)
-        cookies = await ctx.browser.site_cookies(job.url)
-        if cookies:
-            ctx.report(message="Retrying yt-dlp with your signed-in browser session")
-            work_dir.mkdir(parents=True, exist_ok=True)
-            cookiefile = work_dir / "cookies.txt"
-            cookiefile.write_text(to_netscape_cookies(cookies), encoding="utf-8")
+    skip_ytdlp = bool(mem and mem.skip_ytdlp())
+    ytdlp_kw = {
+        "signed_in_first": bool(mem and mem.route == "ytdlp-signed-in"),
+        "impersonate": bool(mem and mem.impersonate),
+    }
+    if ytdlp_kw["signed_in_first"] or ytdlp_kw["impersonate"]:
+        trace.used_memory = mem.route
+
+    if skip_ytdlp:
+        # 1'. Remembered: yt-dlp doesn't work here, the browser does. Skip ahead
+        # (straight to capture if that's what worked), and try yt-dlp only if
+        # the browser comes up empty this time.
+        trace.used_memory = mem.route
+        log.info("Site memory for %s: %s worked, yt-dlp failed %d times", mem.site, mem.route, mem.ytdlp_failures)
+        ctx.report(status=JobStatus.RESOLVING, progress=None,
+                   message=f"Going straight to the browser (remembered: yt-dlp doesn't work on {mem.site})")
+        if mem.route in ("bytes", "capture"):
             try:
-                res = await ytdlp(job.url, cookiefile=cookiefile)
-                return PipelineResult.from_download(res, "yt-dlp (signed in)")
-            except engine.YtdlpFailed as e2:
-                log.info("yt-dlp with profile cookies also failed: %s", e2)
-                errors.append(f"yt-dlp with session: {e2}")
-            finally:
-                cookiefile.unlink(missing_ok=True)
-    _check(ctx.cancel)
+                return await _capture(ctx, None)
+            except NoMediaFoundError as e:
+                log.info("Remembered capture found nothing on %s: %s", job.url, e)
+                errors.append(f"capture: {e}")
+            _check(ctx.cancel)
+    else:
+        # 1. yt-dlp directly on the page. Meanwhile, start the browser if step 2
+        # looks likely, so it's ready if yt-dlp comes up empty.
+        warm = asyncio.ensure_future(_warm_browser_if_needed(ctx))
+        _background.add(warm)
+        warm.add_done_callback(_background.discard)
+        result, login_hint = await _ytdlp_stage(ctx, ytdlp, errors, trace, **ytdlp_kw)
+        if result:
+            return result
+        _check(ctx.cancel)
 
     # 2. headless browser: watch the network while the player starts
     ctx.report(status=JobStatus.RESOLVING, message="Loading page in browser to find the stream", progress=None)
-    sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel)
+    # The page records its player from the start: if it only has a MediaSource
+    # player, capture carries on with the same page (sniff.session).
+    sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel, record_to=work_dir / "capture")
     if sniff.drm:
         raise DRMProtectedError(sniff.drm)
     if sniff.blocked and not sniff.candidates and not sniff.mse:
@@ -203,19 +351,15 @@ async def run_pipeline(ctx: JobContext) -> PipelineResult:
         finally:
             cookiefile.unlink(missing_ok=True)  # session cookies; don't leave them lying around
 
-    # 3. MediaSource capture
+    # 3. MediaSource capture (following the bytes where it can)
     if sniff.mse:
-        ffmpeg = s.ffmpeg
-        if not ffmpeg:
-            raise VidgrabError("ffmpeg is required for stream capture but wasn't found on PATH")
-        ctx.report(message="Capturing stream from the player (runs at playback speed)", progress=0.0)
-        capture = await ctx.browser.capture(job.url, work_dir / "capture", cancel=ctx.cancel, report=ctx.report)
-        title = capture.title or title
-        ctx.report(status=JobStatus.PROCESSING, message="Muxing captured stream", speed=None, eta=None)
-        stem = s.download_dir / f"{safe_filename(title, escape=False)} [{job.id[:8]}]"
-        out = await mux_capture(ffmpeg, capture.tracks, work_dir / "capture", stem, ctx.cancel)
-        method = "mse-capture" if capture.complete else "mse-capture (incomplete: player stopped early)"
-        return PipelineResult([out], method, title)
+        return await _capture(ctx, title, session=sniff.session)
+
+    if skip_ytdlp:
+        # Memory was wrong this time: yt-dlp is all that's left to try.
+        result, login_hint = await _ytdlp_stage(ctx, ytdlp, errors, trace, **ytdlp_kw)
+        if result:
+            return result
 
     if login_hint:
         raise LoginRequiredError(site, login_hint)

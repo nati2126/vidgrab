@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import http.server
+import re
 import shutil
 import subprocess
 import threading
@@ -35,6 +36,8 @@ def _ffmpeg(*args: str) -> None:
 
 
 class _Handler(http.server.SimpleHTTPRequestHandler):
+    # path -> times a browser navigated to it (yt-dlp sends a Chrome UA, but no Sec-Fetch-*)
+    browser_hits: dict[str, int] = {}
     extensions_map = {
         **http.server.SimpleHTTPRequestHandler.extensions_map,
         ".m3u8": "application/vnd.apple.mpegurl",
@@ -48,6 +51,14 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
+        if self.headers.get("Sec-Fetch-Dest") == "document":
+            _Handler.browser_hits[self.path] = _Handler.browser_hits.get(self.path, 0) + 1
+        if self.path.startswith("/disguised/"):
+            return self._disguised()
+        if self.path.startswith("/ranged/"):
+            return self._ranged()
+        if self.path.startswith("/opaque/manifest"):
+            return self._opaque_manifest()
         # /private.html stands in for a members-only page: it needs the session cookie.
         if self.path.startswith("/private") and "session=ok" not in (self.headers.get("Cookie") or ""):
             self.send_error(403, "Log in required")
@@ -64,6 +75,53 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             else:
                 self.path = self.path.removeprefix("/members")
         super().do_GET()
+
+
+    def _disguised(self) -> None:
+        # /disguised/<track>[/<rendition>]/<n>.jpg: an fMP4 piece served as a
+        # "JPEG", with a fake image header the player strips (what
+        # follow-the-bytes must see through).
+        *dirs, name = self.path.split("/")[2:]
+        stem = name.removesuffix(".jpg")
+        f = Path(self.directory, "fmp4", *dirs) / ("init.mp4" if stem == "init" else f"seg{stem}.m4s")
+        if not f.is_file():
+            self.send_error(404)
+            return
+        body = FAKE_JPEG_HEADER + f.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _opaque_manifest(self) -> None:
+        # The HLS test playlist under a name and type that give nothing away.
+        text = (Path(self.directory) / "hls" / "index.m3u8").read_text(encoding="utf-8")
+        body = re.sub(r"(?m)^index", "/hls/index", text).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _ranged(self) -> None:
+        # A media file under an opaque name, served only in byte ranges.
+        data = (Path(self.directory) / "ranged" / self.path.split("/")[2]).read_bytes()
+        m = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+        start = int(m[1]) if m else 0
+        end = min(int(m[2]), len(data) - 1) if m and m[2] else len(data) - 1
+        if start >= len(data):
+            self.send_error(416)
+            return
+        self.send_response(206)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        self.wfile.write(data[start:end + 1])
+
+
+FAKE_JPEG_HEADER = bytes.fromhex("ffd8ffe000104a464946") + bytes(118)  # 128 bytes
 
 
 @pytest.fixture(scope="session")
@@ -115,6 +173,24 @@ def media_server(tmp_path_factory) -> str:
     # Same bytes under an opaque name/type, so only MSE capture can get them.
     shutil.copy(root / "media.webm", root / "media.bin")
     shutil.copy(root / "media-hi.webm", root / "media-hi.bin")
+
+    # 60 s of separate video and audio fMP4 pieces (2 s each), for follow-the-bytes.
+    # Video in two renditions (the test player picks the low one, as a headless
+    # player usually does) and audio.
+    h264 = ["-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p", "-g", "50"]
+    for track, src, codec in (("v/240p", "testsrc=size=320x240:rate=25", h264),
+                              ("v/360p", "testsrc=size=480x360:rate=25", h264),
+                              ("a", "sine=frequency=440", ["-c:a", "aac", "-b:a", "64k"])):
+        d = root / "fmp4" / track
+        d.mkdir(parents=True)
+        _ffmpeg("-f", "lavfi", "-i", src, "-t", "60", *codec, "-f", "hls", "-hls_time", "2",
+                "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", str(d / "init.mp4"),
+                "-hls_segment_filename", str(d / "seg%d.m4s"), "-hls_playlist_type", "vod", str(d / "index.m3u8"))
+    # ...and the same video as one fragmented MP4, fetched by byte range.
+    (root / "ranged").mkdir()
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x120:rate=25", "-t", "60", "-c:v", "libx264",
+            "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p", "-g", "50",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", str(root / "ranged" / "movie.bin"))
 
     handler = functools.partial(_Handler, directory=str(root))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)

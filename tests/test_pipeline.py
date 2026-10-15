@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import subprocess
+
 import threading
 from pathlib import Path
 
 import pytest
 
+from vidgrab import browser as browser_mod
 from vidgrab.browser import BrowserManager
 from vidgrab.errors import DRMProtectedError, LoginRequiredError, NoMediaFoundError
 from vidgrab.models import Job
@@ -19,7 +21,7 @@ pytestmark = pytest.mark.browser
 
 def probe(path: Path) -> dict:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json", str(path)],
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,height", "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
     ).stdout
     return json.loads(out)
@@ -145,3 +147,78 @@ async def test_aes128_hls_is_decrypted_not_refused(settings, media_server):
     errors = subprocess.run(["ffmpeg", "-v", "error", "-i", str(result.files[0]), "-f", "null", "-"],
                             capture_output=True, text=True).stderr
     assert errors.strip() == ""
+
+
+async def test_disguised_numbered_pieces_followed_and_fetched(settings, media_server):
+    from conftest import _Handler
+
+    _Handler.browser_hits.pop("/segments.html", None)
+    result = await run(settings, f"{media_server}/segments.html")
+    assert result.method == "follow-the-bytes"
+    info = probe(result.files[0])
+    assert {s["codec_type"] for s in info["streams"]} == {"video", "audio"}
+    assert float(info["format"]["duration"]) == pytest.approx(60, abs=1.5)
+    # The player played 240p; the 360p rendition was found and downloaded instead.
+    assert max(s.get("height", 0) for s in info["streams"]) == 360
+    # Sniffing handed its page to capture: the page was loaded once.
+    assert _Handler.browser_hits["/segments.html"] == 1
+
+
+async def test_quality_cap_is_respected(settings, media_server):
+    from vidgrab.models import JobOptions
+
+    browser = BrowserManager(settings)
+    try:
+        job = Job(url=f"{media_server}/segments.html", options=JobOptions(quality="240"))
+        ctx = JobContext(job, settings, browser, threading.Event(), lambda **f: None)
+        result = await run_pipeline(ctx)
+    finally:
+        await browser.close()
+    assert result.method == "follow-the-bytes"
+    assert max(s.get("height", 0) for s in probe(result.files[0])["streams"]) == 240
+
+
+async def test_byte_ranges_of_one_resource_followed_and_fetched(settings, media_server):
+    result = await run(settings, f"{media_server}/ranged.html")
+    assert result.method == "follow-the-bytes"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(60, abs=1.5)
+
+
+async def test_service_workers_are_blocked(settings, media_server):
+    # A worker answering the page's requests would hide them from the sniffer.
+    # Blocked, a worker can still register, but never becomes ready or controls the page.
+    browser = BrowserManager(settings)
+    try:
+        page = await (await browser.context()).new_page()
+        await page.goto(f"{media_server}/plain.html")
+        await page.evaluate("navigator.serviceWorker && navigator.serviceWorker.register('/sw.js').catch(() => {})")
+        await page.wait_for_timeout(1500)
+        await page.reload()
+        assert not await page.evaluate("!!(navigator.serviceWorker && navigator.serviceWorker.controller)")
+    finally:
+        await browser.close()
+
+
+@pytest.mark.parametrize("query", ["", "?data=1"])
+async def test_playlist_built_in_memory_is_found(settings, media_server, query):
+    result = await run(settings, f"{media_server}/blob_manifest.html{query}")
+    assert result.method == "browser-hls"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(3, abs=0.5)
+
+
+async def test_player_reports_a_source_the_network_hides(settings, media_server):
+    result = await run(settings, f"{media_server}/player_source.html")
+    assert result.method == "browser-hls"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(3, abs=0.5)
+
+
+async def test_players_are_asked_for_their_best_rendition(settings, media_server):
+    browser = BrowserManager(settings)
+    try:
+        page = await browser._new_page(browser_mod._PageEvents(), capture=False)
+        await page.goto(f"{media_server}/player_source.html")
+        await page.wait_for_function("window.hls && window.hls.url")
+        assert await page.evaluate("window.__vgTopQuality()") == 1
+        assert await page.evaluate("[hls.currentLevel, hls.autoLevelCapping]") == [1, -1]  # the 720p level, uncapped
+    finally:
+        await browser.close()

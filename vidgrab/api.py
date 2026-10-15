@@ -335,6 +335,16 @@ def create_app(
         asyncio.get_running_loop().call_later(0.5, on_restart)
         return {"restarting": True}
 
+    @app.get("/api/sites", dependencies=auth)
+    def list_sites(m: JobManager = Depends(mgr)):
+        """Per-site memory: what worked on each site, most recent first."""
+        return [r.to_dict() for r in m.sites.list()]
+
+    @app.delete("/api/sites/{site}", status_code=204, dependencies=auth)
+    def forget_site(site: str, m: JobManager = Depends(mgr)):
+        if not m.sites.forget(site):
+            raise HTTPException(404, "vidgrab doesn't remember anything about that site")
+
     @app.get("/api/settings", dependencies=auth)
     def get_settings():
         return {

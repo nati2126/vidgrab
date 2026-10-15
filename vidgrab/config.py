@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 
@@ -50,7 +52,9 @@ class Settings:
     download_dir: Path
     host: str = "127.0.0.1"
     port: int = 8765
-    max_concurrent_jobs: int = 2
+    max_concurrent_jobs: int = 3
+    # Connections per download (HLS/DASH fragments, or byte ranges of one file).
+    connections: int = 8
     # Seconds to wait on a page for a media request to show up.
     browser_timeout: float = 45.0
     # Hard cap on real-time MSE capture of a single video.
@@ -87,6 +91,21 @@ class Settings:
     def tmp_dir(self) -> Path:
         return self.data_dir / "tmp"
 
+    @cached_property
+    def download_tmp_dir(self) -> Path:
+        """Where yt-dlp assembles files. On the download folder's drive, so a
+        finished multi-GB file is renamed into place instead of copied across drives."""
+        try:
+            if os.stat(self.download_dir).st_dev != os.stat(self.tmp_dir).st_dev:
+                d = self.download_dir / ".vidgrab-tmp"
+                d.mkdir(exist_ok=True)
+                if os.name == "nt":
+                    ctypes.windll.kernel32.SetFileAttributesW(str(d), 0x2)  # hidden
+                return d
+        except OSError:
+            pass
+        return self.tmp_dir
+
     @property
     def log_dir(self) -> Path:
         return self.data_dir / "logs"
@@ -111,7 +130,8 @@ class Settings:
             download_dir=Path(_env("DOWNLOAD_DIR") or _default_download_dir()),
             host=_env("HOST", "127.0.0.1"),
             port=int(_env("PORT", "8765")),
-            max_concurrent_jobs=max(1, int(_env("MAX_JOBS", "2"))),
+            max_concurrent_jobs=max(1, int(_env("MAX_JOBS", "3"))),
+            connections=max(1, int(_env("CONNECTIONS", "8"))),
             browser_timeout=float(_env("BROWSER_TIMEOUT", "45")),
             capture_timeout=float(_env("CAPTURE_TIMEOUT", str(3 * 60 * 60))),
             capture_playback_rate=float(_env("CAPTURE_RATE", "4")),

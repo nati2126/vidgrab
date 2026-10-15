@@ -1,0 +1,19 @@
+<!doctype html><title>Memory Playlist Player</title>
+<video muted></video>
+<script>
+  // The playlists are built in JavaScript and handed over as in-memory URLs,
+  // so no playlist ever crosses the network. Default: a master playlist (blob:)
+  // whose variant is another blob:. With ?data=1, a data: URL fetched by the page.
+  const variant = [
+    '#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:3', '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXTINF:3.0,', location.origin + '/hls/index0.ts', '#EXT-X-ENDLIST', '',
+  ].join('\n');
+  if (new URLSearchParams(location.search).has('data')) {
+    fetch('data:application/vnd.apple.mpegurl;base64,' + btoa(variant)).then((r) => r.text()).then((t) => { window.loaded = t; });
+  } else {
+    const blobUrl = (text) => URL.createObjectURL(new Blob([text], { type: 'application/vnd.apple.mpegurl' }));
+    const variantUrl = blobUrl(variant);
+    const master = ['#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x240', variantUrl, ''].join('\n');
+    window.source = blobUrl(master);  // what a player would be handed
+  }
+</script>

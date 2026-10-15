@@ -3,9 +3,12 @@ URLs the browser sniffer finds (with the page's headers and cookies)."""
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,8 +16,9 @@ from typing import Any
 
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
-from yt_dlp.utils import DownloadError, UnsupportedError, match_filter_func
+from yt_dlp.utils import DownloadError, ReExtractInfo, UnsupportedError, match_filter_func
 
+from . import fastdl
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, VidgrabError
 from .media import safe_filename
@@ -45,6 +49,8 @@ class DownloadResult:
     # Set instead of `files` when the URL was a playlist/channel: one
     # {"url", "title"} per video, to be queued as separate jobs.
     entries: list[dict[str, Any]] = field(default_factory=list)
+    # yt-dlp had to connect like a browser (bot protection).
+    impersonated: bool = False
 
 
 class _Logger:
@@ -73,12 +79,26 @@ def wants_impersonation(msg: str) -> bool:
     return bool(_IMPERSONATE_MSG.search(msg))
 
 
+@functools.cache
 def impersonation_available() -> bool:
     try:
         with yt_dlp.YoutubeDL({"quiet": True}) as y:
             return y._impersonate_target_available(ImpersonateTarget())
     except Exception:
         return False
+
+
+@functools.cache
+def _site_extractors() -> tuple[type, ...]:
+    from yt_dlp.extractor import gen_extractor_classes
+
+    return tuple(ie for ie in gen_extractor_classes() if ie.ie_key() != "Generic")
+
+
+def has_site_extractor(url: str) -> bool:
+    """Whether yt-dlp has an extractor written for this site, rather than only
+    its generic page scan. Blocking (~1 s the first time, then milliseconds)."""
+    return any(ie.suitable(url) for ie in _site_extractors())
 
 
 def is_drm_message(msg: str) -> bool:
@@ -172,14 +192,15 @@ def build_options(
         "format": format_selector(quality),
         "merge_output_format": "mp4/mkv",
         "outtmpl": {"default": outtmpl, "pl_thumbnail": ""},
-        "paths": {"home": str(settings.download_dir), "temp": str(settings.tmp_dir / job_id)},
+        "paths": {"home": str(settings.download_dir), "temp": str(settings.download_tmp_dir / job_id)},
         "windowsfilenames": True,
         "continuedl": True,
         "retries": 10,
         "fragment_retries": 10,
         "file_access_retries": 5,
         "retry_sleep_functions": {"http": lambda n: min(30, 2**n), "fragment": lambda n: min(30, 2**n)},
-        "concurrent_fragment_downloads": 8,
+        "concurrent_fragment_downloads": settings.connections,
+        fastdl.CANCEL_PARAM: cancel,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
     })
@@ -254,9 +275,57 @@ def _same_page_key(url: str) -> str:
     return url.split("#", 1)[0].rstrip("/").lower()
 
 
-def _run(url: str, opts: dict[str, Any], cancel: threading.Event, *, download: bool) -> dict[str, Any]:
+class _YoutubeDL(yt_dlp.YoutubeDL):
+    """Sends plain HTTP(S) files through the multi-connection downloader."""
+
+    def dl(self, name, info, subtitle=False, test=False):
+        if subtitle or test or name == "-" or not fastdl.suitable(info, self.params):
+            return super().dl(name, info, subtitle, test)
+        fd = fastdl.ParallelHttpFD(self, self.params)
+        for hook in self._progress_hooks:
+            fd.add_progress_hook(hook)
+        new_info = self._copy_infodict(info)
+        if new_info.get("http_headers") is None:
+            new_info["http_headers"] = self._calc_headers(new_info)
+        return fd.download(name, new_info, subtitle)
+
+
+# What the quality picker just looked up, so the download that follows it
+# doesn't extract the same page again (seconds on YouTube). Single use, short-lived.
+_PROBE_TTL = 600.0
+_probed: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_probed_lock = threading.Lock()
+
+
+def _remember_probe(url: str, info: dict[str, Any]) -> None:
+    clean = yt_dlp.YoutubeDL.sanitize_info(info, remove_private_keys=True)
+    with _probed_lock:
+        _probed[url] = (time.monotonic(), clean)
+        _probed.move_to_end(url)
+        while len(_probed) > 16:
+            _probed.popitem(last=False)
+
+
+def _recall_probe(url: str) -> dict[str, Any] | None:
+    with _probed_lock:
+        item = _probed.pop(url, None)
+    if item and time.monotonic() - item[0] < _PROBE_TTL:
+        return item[1]
+    return None
+
+
+def _run(
+    url: str, opts: dict[str, Any], cancel: threading.Event, *, download: bool, info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with _YoutubeDL(opts) as ydl:
+            if info is not None:
+                try:
+                    return ydl.process_ie_result(info, download=download) or {}
+                except (DownloadError, ReExtractInfo) as e:
+                    if cancel.is_set():
+                        raise
+                    log.info("Looked-up info for %s didn't work (%s); extracting again", url, e)
             return ydl.extract_info(url, download=download) or {}
     except JobCancelled:
         raise
@@ -289,18 +358,27 @@ def download(
     cookiefile: Path | None = None,
     title: str | None = None,
     allow_live: bool = True,
+    impersonate: bool = False,
 ) -> DownloadResult:
-    """Blocking. Run it in a worker thread."""
+    """Blocking. Run it in a worker thread. `impersonate` connects like a
+    browser from the first attempt (the site is known to need it)."""
     kw = dict(
         job_id=job_id, quality=quality, report=report, cancel=cancel,
         headers=headers, cookiefile=cookiefile, title=title, allow_live=allow_live,
     )
-    flags = {"subtitles": True, "impersonate": False}
+    flags = {"subtitles": True, "impersonate": impersonate and impersonation_available()}
+    probed = _recall_probe(url) if headers is None and cookiefile is None else None
     while True:  # at most three attempts: each fallback is used once
         try:
-            info = _run(url, build_options(settings, **flags, **kw), cancel, download=True)
+            opts = build_options(settings, **flags, **kw)
+            if url.startswith("file:"):
+                # A playlist the page built in memory, saved by vidgrab (references
+                # checked to be http(s) only; see media.localize_manifest).
+                opts["enable_file_urls"] = True
+            info = _run(url, opts, cancel, download=True, info=probed)
             break
         except YtdlpFailed as e:
+            probed = None
             if not flags["impersonate"] and wants_impersonation(str(e)) and impersonation_available():
                 log.info("Bot protection on %s; retrying as a browser: %s", url, e)
                 report(message="Site has bot protection; retrying as a regular browser")
@@ -313,24 +391,25 @@ def download(
                 raise
 
     files = _collect_files(info)
+    impersonated = flags["impersonate"]
     if files:
         # e.g. a page with several embedded videos: yt-dlp resolved and
         # downloaded them all in this call. Nothing left to queue.
-        return DownloadResult(files, info.get("title"))
+        return DownloadResult(files, info.get("title"), impersonated=impersonated)
 
     entries = _playlist_entries(info, url)
     if entries is not None:
         if len(entries) == 1:
-            return download(entries[0]["url"], settings, **kw)
+            return download(entries[0]["url"], settings, impersonate=impersonated, **kw)
         if not entries:
             raise YtdlpFailed("the playlist is empty or its videos aren't available")
-        return DownloadResult([], info.get("title"), entries)
+        return DownloadResult([], info.get("title"), entries, impersonated=impersonated)
 
     if info.get("live_status") == "is_live" and not allow_live:
         raise LiveStreamSkipped("live stream skipped (on a video page this is usually an ad)")
     if not files:
         raise YtdlpFailed("yt-dlp finished but produced no file")
-    return DownloadResult(files, info.get("title"))
+    return DownloadResult(files, info.get("title"), impersonated=impersonated)
 
 
 # ---- probing (quality picker) -------------------------------------------------
@@ -398,6 +477,8 @@ def probe(url: str, settings: Settings) -> dict[str, Any]:
     entries = _playlist_entries(info, url)
     if entries is not None:
         return {**base, "playlist": True, "entries": entries, "count": len(entries)}
+    if info.get("live_status") != "is_live":
+        _remember_probe(url, info)
     return {
         **base,
         "playlist": False,

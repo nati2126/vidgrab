@@ -10,7 +10,8 @@ the page in a real headless Chrome and gets the stream the way your browser does
 | 1. yt-dlp | Supported sites, plain `<video>`/og:video/embeds | Fast |
 | 1b. yt-dlp as a browser | Sites behind Cloudflare-style bot checks: retried automatically with a real browser's network fingerprint when yt-dlp hits one | Fast |
 | 2. Browser sniffing | Players that build the URL in JavaScript, signed/expiring URLs, HLS/DASH fetched by script, logged-in pages | Fast (page load + download) |
-| 3. MediaSource capture | `blob:` players whose segment requests are opaque | Real time ÷ playback rate |
+| 3. Follow the bytes | `blob:` players whose segment requests are opaque or disguised | Fast (network speed) |
+| 3b. MediaSource capture | Whatever following the bytes can't work out | Real time ÷ playback rate |
 
 **DRM is out of scope.** If a page uses Encrypted Media Extensions (Netflix,
 Disney+, Prime Video, Spotify…), or a manifest declares Widevine, PlayReady,
@@ -111,7 +112,8 @@ Environment variables (all optional):
 | `VIDGRAB_DOWNLOAD_DIR` | `~\Videos\vidgrab` | Where files go |
 | `VIDGRAB_DATA_DIR` | `%LOCALAPPDATA%\vidgrab` | Job DB, browser profile, temp, logs |
 | `VIDGRAB_PORT` / `VIDGRAB_HOST` | `8765` / `127.0.0.1` | |
-| `VIDGRAB_MAX_JOBS` | `2` | Concurrent downloads |
+| `VIDGRAB_MAX_JOBS` | `3` | Concurrent downloads |
+| `VIDGRAB_CONNECTIONS` | `8` | Connections per download (HLS/DASH fragments, or byte ranges of one file) |
 | `VIDGRAB_BROWSER_TIMEOUT` | `45` | Seconds to wait for a page's player to request media |
 | `VIDGRAB_CAPTURE_TIMEOUT` | `10800` | Upper limit for one MSE capture |
 | `VIDGRAB_CAPTURE_RATE` | `4` | Playback speed during capture (players may clamp it) |
@@ -142,6 +144,7 @@ Environment variables (all optional):
 vidgrab/
   pipeline.py   stage order and fallbacks
   engine.py     yt-dlp wrapper (formats, retries, progress, cancel)
+  fastdl.py     multi-connection downloads of single HTTP files (byte ranges)
   browser.py    Playwright: network sniffing, MSE capture, DRM detection, login
   media.py      URL classification, manifest inspection, ranking (pure, unit-tested)
   remux.py      ffmpeg: joins captured renditions, muxes tracks
@@ -150,6 +153,8 @@ vidgrab/
   api.py        FastAPI REST + WebSocket + security middleware
   tray.py       system-tray app, notifications, start with Windows
   capture.py    turns what the browser extension saw into download candidates
+  follow.py     follow the bytes: match played data to responses, plan and fetch the pieces
+  sites.py      per-site memory of what worked
 extension/      the "Send to vidgrab" Chrome/Edge extension (Manifest V3)
   static/       web UI
 ```
@@ -161,6 +166,64 @@ segments, ad-network requests and preview clips are dropped or ranked down.
 The player is nudged (muted `play()`, common play-button selectors, a click on
 the largest video or iframe). The best candidates go to yt-dlp along with
 the page's headers (Referer, Origin, UA, custom `X-*` tokens) and cookies.
+
+**Speed.** Servers often cap each connection, so a plain file (a progressive
+MP4, YouTube's separate video and audio files, a sniffed CDN file) is split
+into byte ranges fetched over `VIDGRAB_CONNECTIONS` connections, through
+yt-dlp's own fragment downloader (same retries, resume and progress as HLS).
+Servers without range support get one connection, as before. Picking a quality
+with **Choose quality…** and then downloading reuses that lookup instead of
+extracting the page twice. Files are assembled on the download folder's drive,
+so a finished file is renamed into place rather than copied across drives. For
+pages yt-dlp has no extractor for, Chrome starts while yt-dlp is still trying,
+launches once (its UA is remembered), and closes after 10 idle minutes.
+
+**Follow the bytes.** While a `blob:` player plays, vidgrab records both what
+the page downloaded and every chunk the player appended, and matches them byte
+for byte. Ads and previews never match. Pieces disguised as images (a fake
+header in front of the media) are found anyway, with the number of bytes to
+strip. Once each track's source is clear (numbered pieces like `seg-7.jpg`,
+`seg-8.jpg`, or byte ranges of one URL), recording stops and the rest is fetched
+in parallel with the page's cookies. Each piece the player already played must
+match byte for byte, and the result must be as long as the video. Otherwise
+vidgrab falls back to recording in real time. This needs the player to declare
+the video's length, so live streams are always recorded.
+
+A headless player starts on a low rendition, so before downloading vidgrab
+looks for a better one: when the piece URLs carry the rendition (`/720p/`,
+`_1280x720_`), it tries the higher ones (up to the job's quality setting). It
+switches only when the new stream's own header confirms that height, and the
+current stream's header matches the current URL, so a number that merely
+looks like a height (a video ID, say) is never touched.
+
+The browser page loads once: it records the player from the start while it
+looks for manifests, and if there are none it carries on capturing instead of
+reloading. Service workers are blocked in vidgrab's browser, because a worker
+answering the page's requests would hide them from the sniffer.
+
+**Per-site memory.** After each job, vidgrab remembers per site (example.com)
+which method worked, whether yt-dlp failed, and whether yt-dlp needed to
+connect like a browser. Once yt-dlp has failed twice on a site that the browser
+handles, later jobs go straight to the browser (straight to following the bytes
+if that's what worked). yt-dlp is tried again weekly. Memory only reorders. If a
+remembered method fails, the remaining steps still run and the site is
+forgotten. **Sites** in the web UI shows what's remembered, and forgets a site
+(`GET`/`DELETE /api/sites`).
+
+**Asking the page.** Not everything crosses the network in a recognisable
+form, so the page is also asked directly:
+
+* *Playlists built in memory.* Some sites assemble the HLS/DASH playlist in
+  JavaScript and hand the player a `blob:` or `data:` URL. vidgrab catches the
+  playlist text there, saves it, and downloads from it. A saved playlist may
+  only point at `http(s)` addresses (or other captured playlists). Anything
+  else, such as `file:` references, rejects it, so a page can't make
+  vidgrab read local files.
+* *The player's own word.* hls.js, Shaka and dash.js are caught loading their
+  source (when the page exposes them as globals), and video.js and JW Player
+  are asked for theirs. That finds playlists whose URL and content type give
+  nothing away, and those sources rank above guesses from the network. During
+  capture, the same players are asked to switch to their best rendition.
 
 **Capture.** `SourceBuffer.prototype.appendBuffer` is wrapped, and every byte
 the player appends is streamed to disk per track. A new init segment (adaptive

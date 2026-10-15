@@ -1,3 +1,5 @@
+import pytest
+
 from vidgrab.engine import format_selector, is_drm_message, quality_options, wants_impersonation
 from vidgrab.media import classify, detect_block, needs_login, inspect_manifest, rank, replay_headers, safe_filename, to_netscape_cookies
 from vidgrab.models import MediaCandidate, MediaKind
@@ -172,7 +174,7 @@ def test_wants_impersonation():
 
 def _fake_run(attempts, outcomes, tmp_path):
     """Stand-in for engine._run: records each attempt's options, then plays `outcomes`."""
-    def run(url, opts, cancel, *, download):
+    def run(url, opts, cancel, *, download, info=None):
         attempts.append(opts)
         outcome = outcomes[len(attempts) - 1]
         if isinstance(outcome, Exception):
@@ -215,3 +217,47 @@ def test_impersonation_is_tried_only_once(settings, tmp_path, monkeypatch):
         engine.download("https://site/v", settings, job_id="j", quality="best",
                         report=lambda **f: None, cancel=threading.Event())
     assert len(attempts) == 2  # plain, then as a browser; no loop
+
+
+# ---- playlists a page builds in memory -------------------------------------------
+
+def test_manifest_kind_reads_the_text():
+    from vidgrab.media import manifest_kind
+    from vidgrab.models import MediaKind
+
+    assert manifest_kind("\ufeff#EXTM3U\n#EXTINF:1,\na.ts") is MediaKind.HLS
+    assert manifest_kind('<?xml version="1.0"?>\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"/>') is MediaKind.DASH
+    assert manifest_kind("<html><body>#EXTM3U</body></html>") is None
+
+
+def test_localize_hls_resolves_against_the_page_and_maps_memory_urls():
+    from vidgrab.media import localize_manifest
+    from vidgrab.models import MediaKind
+
+    text = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k.key"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nblob:https://site/abc\nlow/v.m3u8\n'
+    out = localize_manifest(MediaKind.HLS, text, "https://site/watch/1", {"blob:https://site/abc": "file:///tmp/p0.m3u8"})
+    assert out.splitlines() == ["#EXTM3U", '#EXT-X-KEY:METHOD=AES-128,URI="https://site/watch/k.key"',
+                                "#EXT-X-STREAM-INF:BANDWIDTH=1", "file:///tmp/p0.m3u8", "https://site/watch/low/v.m3u8"]
+
+
+@pytest.mark.parametrize("text", [
+    "#EXTM3U\n#EXTINF:1,\nfile:///C:/Users/me/secret.txt\n",
+    '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="file:///etc/passwd"\n#EXTINF:1,\na.ts\n',
+    "#EXTM3U\n#EXTINF:1,\nblob:https://site/not-captured\n",
+])
+def test_localize_refuses_anything_but_http(text):
+    from vidgrab.media import localize_manifest
+    from vidgrab.models import MediaKind
+
+    assert localize_manifest(MediaKind.HLS, text, "https://site/", {}) is None
+
+
+def test_localize_dash_anchors_relative_urls_to_the_page():
+    from vidgrab.media import localize_manifest
+    from vidgrab.models import MediaKind
+
+    mpd = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><BaseURL>media/</BaseURL></Period></MPD>'
+    out = localize_manifest(MediaKind.DASH, mpd, "https://site/v/", {})
+    assert "<BaseURL>https://site/v/</BaseURL>" in out  # the chain ends at http, never at the local file
+    bad = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>file:///C:/</BaseURL></MPD>'
+    assert localize_manifest(MediaKind.DASH, bad, "https://site/v/", {}) is None

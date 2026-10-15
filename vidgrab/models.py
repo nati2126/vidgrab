@@ -96,3 +96,6 @@ class MediaCandidate:
     drm: bool = False
     live: bool = False
     score: float = 0.0
+    # Reported by the page's player (or a playlist it built in memory) rather
+    # than recognised from the network.
+    from_player: bool = False

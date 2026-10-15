@@ -1,0 +1,22 @@
+<!doctype html><title>Opaque Source Player</title>
+<video muted></video>
+<script>
+  // A stand-in for hls.js, loaded a moment after the page (like a library
+  // arriving from a CDN) and exposed as window.Hls. The playlist URL looks like
+  // nothing in particular and is served as text/plain, so the network sniffer
+  // can't recognise it; only the player knows what it is.
+  setTimeout(() => {
+    window.Hls = class Hls {
+      constructor() {
+        this.levels = [{ height: 360 }, { height: 720 }, { height: 480 }];
+        this.currentLevel = 0;
+        this.autoLevelCapping = 2;
+      }
+      loadSource(url) { this.url = url; fetch(url).then((r) => r.text()); }
+      attachMedia(video) { this.media = video; }
+    };
+    window.hls = new Hls();
+    hls.loadSource('/opaque/manifest?id=7');
+    hls.attachMedia(document.querySelector('video'));
+  }, 300);
+</script>

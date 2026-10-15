@@ -136,3 +136,19 @@ async def mux_capture(
     await run_ffmpeg(ffmpeg, [*args, str(tmp)], cancel)
     tmp.replace(dest)
     return dest
+
+
+async def media_duration(ffmpeg: str, path: Path) -> float | None:
+    """Container duration in seconds, or None if ffprobe can't tell."""
+    ffprobe = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
+    proc = await asyncio.create_subprocess_exec(
+        str(ffprobe), "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        **_NO_WINDOW,
+    )
+    out, _ = await proc.communicate()
+    try:
+        return float(json.loads(out or b"{}")["format"]["duration"])
+    except (KeyError, ValueError, TypeError):
+        return None

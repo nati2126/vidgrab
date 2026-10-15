@@ -6,6 +6,7 @@ Kept free of Playwright so they're cheap to unit-test.
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -124,6 +125,84 @@ def inspect_manifest(kind: MediaKind, body: str, url: str = "") -> ManifestInfo:
     return ManifestInfo()
 
 
+_MANIFEST_START = re.compile(r"^\ufeff?\s*(?:(#EXTM3U)|(?:<\?xml[^>]*>\s*)?<(?:\w+:)?MPD\b)")
+
+
+def manifest_kind(text: str) -> MediaKind | None:
+    """HLS or DASH, judging by the text itself (for playlists with no telling
+    URL or content type, like ones a page builds in memory)."""
+    m = _MANIFEST_START.match(text[:2048])
+    if not m:
+        return None
+    return MediaKind.HLS if m[1] else MediaKind.DASH
+
+
+def _http(url: str) -> bool:
+    return urlsplit(url).scheme in ("http", "https")
+
+
+def localize_manifest(kind: MediaKind, text: str, base: str, local: dict[str, str]) -> str | None:
+    """A playlist the page built in memory (blob:/data:), rewritten so yt-dlp
+    can read it from disk: references to other in-memory playlists point at
+    their local copies (`local`: in-memory URL -> file URI), relative ones are
+    resolved against the page (`base`). Returns None if anything would resolve
+    to something other than http(s) or one of those copies; a page must not be
+    able to point the download at local files."""
+    def fix(ref: str) -> str | None:
+        if ref in local:
+            return local[ref]
+        absolute = urljoin(base, ref)
+        return absolute if _http(absolute) else None
+
+    if kind is MediaKind.HLS:
+        out = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                if (new := fix(stripped)) is None:
+                    return None
+                out.append(new)
+                continue
+            bad = False
+
+            def sub(m: re.Match) -> str:
+                nonlocal bad
+                new = fix(m[1])
+                bad = bad or new is None
+                return f'URI="{new}"'
+            out.append(_HLS_URI_ATTR.sub(sub, line))
+            if bad:
+                return None
+        return "\n".join(out) + "\n"
+
+    if kind is MediaKind.DASH:
+        try:
+            root = ET.fromstring(re.sub(r"^\ufeff?\s*<\?xml[^>]*>", "", text))
+        except ET.ParseError:
+            return None
+        ns = root.tag[1:root.tag.index("}")] if root.tag.startswith("{") else ""
+        q = (lambda t: f"{{{ns}}}{t}") if ns else (lambda t: t)
+        if ns:
+            ET.register_namespace("", ns)
+        # Every relative chain must end at an http(s) base, never at the file.
+        top = root.findall(q("BaseURL"))
+        if top:
+            for b in top:
+                b.text = urljoin(base, (b.text or "").strip())
+        else:
+            el = ET.Element(q("BaseURL"))
+            el.text = base
+            root.insert(0, el)
+        for el in root.iter():
+            values = [el.text or ""] if el.tag == q("BaseURL") else []
+            values += [v for k, v in el.attrib.items() if k in ("media", "initialization", "sourceURL", "href")]
+            for v in values:
+                if urlsplit(v.strip()).scheme and not _http(v.strip()):
+                    return None
+        return ET.tostring(root, encoding="unicode")
+    return None
+
+
 def replay_headers(headers: dict[str, str]) -> dict[str, str]:
     out = {}
     for k, v in headers.items():
@@ -146,6 +225,8 @@ def score(c: MediaCandidate) -> float:
         s -= 35
     if c.live:
         s -= 80  # try every finished video first
+    if c.from_player:
+        s += 30  # the player itself said it's playing this
     return s
 
 

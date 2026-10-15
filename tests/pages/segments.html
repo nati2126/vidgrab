@@ -1,0 +1,38 @@
+<!doctype html><title>Disguised Segments Player</title>
+<video muted></video>
+<script>
+  // Separate video and audio fMP4 pieces, served as numbered "JPEGs" with a
+  // 128-byte fake image header that the player strips before appending.
+  // Pieces are fetched as playback needs them, like a real adaptive player.
+  // Video exists in 240p and 360p; like a headless player, this one plays 240p.
+  const HEADER = 128;
+  const v = document.querySelector('video');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  const get = async (url) => {
+    const r = await fetch(url);
+    return r.ok ? (await r.arrayBuffer()).slice(HEADER) : null;
+  };
+  const append = (sb, data) => new Promise((done) => {
+    sb.addEventListener('updateend', done, { once: true });
+    sb.appendBuffer(data);
+  });
+  const ahead = () => (v.buffered.length ? v.buffered.end(v.buffered.length - 1) - v.currentTime : 0);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function feed(sb, track) {
+    await append(sb, await get(`/disguised/${track}/init.jpg`));
+    for (let n = 0; ; n++) {
+      while (ahead() > 8) await sleep(100);
+      const piece = await get(`/disguised/${track}/${n}.jpg`);
+      if (!piece) return;
+      await append(sb, piece);
+    }
+  }
+  ms.addEventListener('sourceopen', async () => {
+    ms.duration = 60;  // real players take this from their manifest
+    const video = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+    const audio = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    await Promise.all([feed(video, 'v/240p'), feed(audio, 'a')]);
+    ms.endOfStream();
+  });
+</script>

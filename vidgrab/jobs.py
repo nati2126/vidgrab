@@ -18,6 +18,7 @@ from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, VidgrabError
 from .models import Job, JobOptions, JobStatus
 from .pipeline import JobContext, PipelineResult, run_pipeline
+from .sites import SiteMemory
 from .store import JobStore
 
 log = logging.getLogger("vidgrab.jobs")
@@ -47,6 +48,7 @@ class JobManager:
     ) -> None:
         self.settings = settings
         self.store = store
+        self.sites = SiteMemory(store)
         self.browser = browser
         self._runner = runner
         self._jobs: dict[str, Job] = {}
@@ -252,6 +254,8 @@ class JobManager:
         self._last_emit.pop(job.id, None)
         self._last_persist.pop(job.id, None)
         shutil.rmtree(self.settings.tmp_dir / job.id, ignore_errors=True)
+        if self.settings.download_tmp_dir != self.settings.tmp_dir:
+            shutil.rmtree(self.settings.download_tmp_dir / job.id, ignore_errors=True)
         if job.status.terminal and job.status is not JobStatus.CANCELLED:
             for fn in self._listeners:
                 try:
@@ -320,6 +324,7 @@ class JobManager:
                 cancel=cancel,
                 report=self.reporter(job_id),
                 capture=self._captures.get(job_id),
+                sites=self.sites,
             )
             try:
                 result = await self._runner(ctx)

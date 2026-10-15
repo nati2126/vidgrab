@@ -1,0 +1,28 @@
+<!doctype html><title>Ranged Player</title>
+<video muted></video>
+<script>
+  // One fragmented MP4 under an opaque name, fetched a piece at a time with
+  // Range requests (small, as the test file is small) and appended as it arrives.
+  const CHUNK = 16 * 1024;
+  const v = document.querySelector('video');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  const append = (sb, data) => new Promise((done) => {
+    sb.addEventListener('updateend', done, { once: true });
+    sb.appendBuffer(data);
+  });
+  const ahead = () => (v.buffered.length ? v.buffered.end(v.buffered.length - 1) - v.currentTime : 0);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  ms.addEventListener('sourceopen', async () => {
+    ms.duration = 60;  // real players take this from their manifest
+    const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+    for (let start = 0, total = Infinity; start < total; start += CHUNK) {
+      while (ahead() > 8) await sleep(100);
+      const r = await fetch('/ranged/movie.bin', { headers: { Range: `bytes=${start}-${start + CHUNK - 1}` } });
+      if (r.status !== 206) break;
+      total = Number(r.headers.get('Content-Range').split('/')[1]);
+      await append(sb, await r.arrayBuffer());
+    }
+    ms.endOfStream();
+  });
+</script>
