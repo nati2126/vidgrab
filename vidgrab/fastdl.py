@@ -7,6 +7,10 @@ into byte ranges and handed to yt-dlp's own fragment machinery, which already
 does the concurrent downloads, retries, resume (.ytdl state) and progress
 reporting that HLS/DASH downloads use.
 
+How many ranges run at once adapts to the server (see Throttle): it starts at
+two and opens more only while that makes the download faster, and backs off
+when the server pushes back.
+
 Anything that doesn't fit (no range support, small files, live streams,
 impersonated connections) goes to yt-dlp's normal single-connection downloader.
 """
@@ -15,6 +19,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 from yt_dlp.downloader.fragment import FragmentFD
@@ -45,6 +52,88 @@ def plan_ranges(size: int, connections: int) -> list[tuple[int, int]]:
     return [(start, min(start + chunk, size)) for start in range(0, size, chunk)]
 
 
+class Throttle:
+    """How many ranges download at once, adjusted to what the server gives.
+
+    Servers differ: some cap each connection (more connections, more speed),
+    some cap each client (more connections, nothing gained), some refuse too
+    many. So: start with START connections and measure the speed over short
+    windows. If a window is GAIN faster than the best so far, double the
+    connections (up to `ceiling`); otherwise go back to the last count that
+    helped and stay there. The window right after a change is skipped, since
+    new connections are still starting up. A 429/503/403 from the server
+    halves the count and stops any further growth."""
+
+    START = 2
+    GAIN = 1.15
+    WINDOW = 1.5  # seconds
+    PUSHBACK_STATUSES = (403, 429, 503)
+
+    def __init__(self, ceiling: int, start: int = START, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ceiling = max(1, ceiling)
+        self.limit = max(1, min(start, self.ceiling))
+        self.peak = self.limit
+        self.active = 0
+        self._clock = clock
+        self._cond = threading.Condition()
+        self._growing = self.limit < self.ceiling
+        self._best_rate = 0.0
+        self._helped = self.limit  # last count that made things faster
+        self._win_start: float | None = None
+        self._win_bytes = 0
+        self._skip = True  # the first window includes connection setup
+
+    def acquire(self) -> None:
+        with self._cond:
+            while self.active >= self.limit:
+                self._cond.wait(0.5)
+            self.active += 1
+
+    def release(self) -> None:
+        with self._cond:
+            self.active -= 1
+            self._cond.notify_all()
+
+    def observe(self, downloaded: int) -> None:
+        """Bytes downloaded so far (from progress reports): adjust at window ends."""
+        with self._cond:
+            now = self._clock()
+            if self._win_start is None:
+                self._win_start, self._win_bytes = now, downloaded
+                return
+            if now - self._win_start < self.WINDOW:
+                return
+            rate = (downloaded - self._win_bytes) / (now - self._win_start)
+            self._win_start, self._win_bytes = now, downloaded
+            if self._skip:
+                self._skip = False
+                return
+            if self._growing:
+                if rate > self._best_rate * self.GAIN:
+                    self._best_rate = rate
+                    self._helped = self.limit
+                    self.limit = min(self.ceiling, self.limit * 2)
+                    self.peak = max(self.peak, self.limit)
+                    self._growing = self.limit < self.ceiling
+                    self._skip = True
+                    self._cond.notify_all()
+                else:
+                    if self.limit != self._helped:
+                        log.debug("%d connections were no faster than %d; going back", self.limit, self._helped)
+                    self.limit = self._helped  # more didn't help: back to what did
+                    self._growing = False
+            self._best_rate = max(self._best_rate, rate)
+
+    def push_back(self) -> None:
+        """The server answered "too many" (or refused): use fewer connections."""
+        with self._cond:
+            if self.limit > 1:
+                self.limit = max(1, self.limit // 2)
+                log.info("Server pushed back; down to %d connection(s)", self.limit)
+            self._growing = False
+            self._cond.notify_all()
+
+
 def parse_content_range(value: str | None) -> int | None:
     """Total size from a `Content-Range: bytes 0-0/12345` header."""
     if not value or "/" not in value:
@@ -72,6 +161,7 @@ class ParallelHttpFD(FragmentFD):
     FD_NAME = "parallel-http"
 
     _size: int | None = None
+    _throttle: Throttle | None = None
 
     def real_download(self, filename: str, info_dict: dict[str, Any]) -> bool:
         url = info_dict["url"]
@@ -96,7 +186,8 @@ class ParallelHttpFD(FragmentFD):
 
         ctx: dict[str, Any] = {"filename": filename, "total_frags": len(fragments)}
         self._prepare_and_start_frag_download(ctx, info_dict)
-        log.info("%d connections, %d ranges for %s (%d MB)", connections, len(fragments), url[:120], size >> 20)
+        self._throttle = Throttle(connections)
+        log.info("Up to %d connections, %d ranges for %s (%d MB)", connections, len(fragments), url[:120], size >> 20)
 
         def check(content: bytes, index: int) -> bytes:
             if len(content) != expected[index]:
@@ -111,6 +202,7 @@ class ParallelHttpFD(FragmentFD):
         if (got := os.path.getsize(filename)) != size:
             self.try_remove(filename)
             raise DownloadError(f"downloaded {got} bytes, expected {size}")
+        log.info("Done with %d connection(s) (peak %d)", self._throttle.limit, self._throttle.peak)
         return True
 
     def _single(self, filename: str, info_dict: dict[str, Any]) -> bool:
@@ -135,10 +227,27 @@ class ParallelHttpFD(FragmentFD):
         # All ranges are queued up front; once cancelled, don't start any more.
         if (cancel := self.params.get(CANCEL_PARAM)) is not None and cancel.is_set():
             raise JobCancelled()
-        return super()._download_fragment(ctx, frag_url, info_dict, headers, request_data)
+        throttle = self._throttle
+        if throttle is None:
+            return super()._download_fragment(ctx, frag_url, info_dict, headers, request_data)
+        throttle.acquire()
+        try:
+            if cancel is not None and cancel.is_set():
+                raise JobCancelled()
+            return super()._download_fragment(ctx, frag_url, info_dict, headers, request_data)
+        finally:
+            throttle.release()
+
+    def report_retry(self, err, *args, **kwargs):
+        status = getattr(err, "status", None)
+        if self._throttle is not None and status in Throttle.PUSHBACK_STATUSES:
+            self._throttle.push_back()
+        return super().report_retry(err, *args, **kwargs)
 
     def _hook_progress(self, status: dict[str, Any], info_dict: dict[str, Any]) -> None:
         # The fragment code only estimates the total; we know it exactly.
         if self._size and status.get("status") == "downloading":
             status = {**status, "total_bytes": self._size}
+            if self._throttle is not None and status.get("downloaded_bytes") is not None:
+                self._throttle.observe(status["downloaded_bytes"])
         super()._hook_progress(status, info_dict)

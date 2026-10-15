@@ -1,5 +1,6 @@
 """Multi-connection HTTP downloads against a local server that caps each
-connection's speed, the way many CDNs do."""
+connection's speed (like many CDNs), each client's (like some origin
+servers), or how many connections it accepts."""
 
 from __future__ import annotations
 
@@ -28,6 +29,10 @@ class _RangeServer(http.server.ThreadingHTTPServer):
     requests: list[str]
     active = 0
     peak = 0
+    per_connection = PER_CONNECTION  # bytes/s for each connection
+    total_rate: float | None = None  # bytes/s shared by all connections (a per-client cap)
+    max_concurrent: int | None = None  # more than this at once get HTTP 429
+    refused = 0
 
     def handle_error(self, request, client_address) -> None:
         pass  # clients hanging up mid-body is expected here
@@ -50,6 +55,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         srv = self.server
         rng = self.headers.get("Range")
         srv.requests.append(rng or "")
+        if body and srv.max_concurrent and srv.active >= srv.max_concurrent and rng != "bytes=0-0":
+            srv.refused += 1
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         start, end = 0, SIZE - 1
         if srv.ranges and rng and (m := re.fullmatch(r"bytes=(\d+)-(\d*)", rng)):
             start = int(m[1])
@@ -74,7 +85,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 n = min(block, end - pos + 1)
                 self.wfile.write(DATA[pos:pos + n])
                 pos += n
-                ahead = (pos - start) / PER_CONNECTION - (time.monotonic() - began)
+                ahead = (pos - start) / srv.per_connection - (time.monotonic() - began)
+                if srv.total_rate:
+                    with srv.lock:
+                        srv.sent += n
+                        ahead = max(ahead, srv.sent / srv.total_rate - (time.monotonic() - srv.t0))
                 if ahead > 0:
                     time.sleep(ahead)
         except (ConnectionError, OSError):
@@ -87,6 +102,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 def range_server():
     srv = _RangeServer(("127.0.0.1", 0), _Handler)
     srv.requests = []
+    srv.lock, srv.sent, srv.t0 = threading.Lock(), 0, time.monotonic()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
@@ -133,7 +149,7 @@ def test_server_without_ranges_gets_one_connection(settings, range_server):
     assert [r for r in range_server.requests if r and r != "bytes=0-0"] == []
 
 
-def test_parallel_is_faster_on_throttled_connections(settings, range_server):
+def test_parallel_is_faster_on_throttled_connections(settings, range_server, small_ranges):
     t = time.monotonic()
     _download(settings, range_server, connections=1)
     single = time.monotonic() - t
@@ -160,3 +176,88 @@ def test_download_after_probe_skips_second_extraction(settings, range_server):
     res = _download(settings, range_server)
     assert _sha(res.files[0]) == hashlib.sha256(DATA).hexdigest()
     assert range_server.requests.count("") == page_loads  # no new un-ranged GET: nothing re-extracted
+
+
+
+# ---- adapting the number of connections ----------------------------------------
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def run_windows(t: fastdl.Throttle, clock: FakeClock, rate_per_conn: float, cap: float | None = None,
+                windows: int = 12) -> None:
+    """Feed progress at what `limit` connections would achieve, window by window."""
+    downloaded = 0
+    t.observe(downloaded)
+    for _ in range(windows):
+        rate = t.limit * rate_per_conn if cap is None else min(cap, t.limit * rate_per_conn)
+        clock.t += t.WINDOW
+        downloaded += int(rate * t.WINDOW)
+        t.observe(downloaded)
+
+
+def test_throttle_grows_while_it_helps():
+    clock = FakeClock()
+    t = fastdl.Throttle(ceiling=16, clock=clock)
+    run_windows(t, clock, rate_per_conn=4e6)  # every connection adds speed
+    assert t.limit == 16
+
+
+def test_throttle_settles_when_the_server_caps_the_client():
+    clock = FakeClock()
+    t = fastdl.Throttle(ceiling=16, clock=clock)
+    run_windows(t, clock, rate_per_conn=8e6, cap=16e6)  # 2 connections already max it out
+    assert t.limit == 2 and t.peak == 4  # tried 4, saw no gain, went back
+
+
+def test_throttle_backs_off_on_push_back():
+    t = fastdl.Throttle(ceiling=8, start=8)
+    t.push_back()
+    assert t.limit == 4
+    t.push_back()
+    t.push_back()
+    t.push_back()
+    assert t.limit == 1
+
+
+@pytest.fixture
+def small_ranges(monkeypatch):
+    # Many small ranges and short measuring windows, so a 40 MB test file
+    # (a couple of seconds' download) has room to ramp up.
+    monkeypatch.setattr(fastdl, "MIN_CHUNK", 1024 * 1024)
+    monkeypatch.setattr(fastdl, "MAX_CHUNK", 1024 * 1024)
+    monkeypatch.setattr(fastdl.Throttle, "WINDOW", 0.2)
+
+
+def test_ramps_up_on_per_connection_limits(settings, range_server, small_ranges):
+    t = time.monotonic()
+    res = _download(settings, range_server, connections=8)
+    elapsed = time.monotonic() - t
+    assert _sha(res.files[0]) == hashlib.sha256(DATA).hexdigest()
+    assert range_server.peak >= 8  # grew from 2 to the ceiling
+    assert elapsed < SIZE / PER_CONNECTION / 2  # well over twice one connection's speed
+
+
+def test_stays_low_when_the_server_caps_the_client(settings, range_server, monkeypatch):
+    # Realistic range sizes: with tiny ones, request overhead dominates and
+    # extra connections look like a gain even against a capped client.
+    monkeypatch.setattr(fastdl, "MIN_CHUNK", 4 * 1024 * 1024)
+    monkeypatch.setattr(fastdl, "MAX_CHUNK", 4 * 1024 * 1024)
+    monkeypatch.setattr(fastdl.Throttle, "WINDOW", 0.3)
+    range_server.per_connection = 10**9  # connections aren't limited...
+    range_server.total_rate = 16 * 1024 * 1024  # ...the client is
+    res = _download(settings, range_server, connections=8)
+    assert _sha(res.files[0]) == hashlib.sha256(DATA).hexdigest()
+    assert range_server.peak <= 4  # tried more once, saw no gain
+
+
+def test_backs_off_when_the_server_refuses(settings, range_server, small_ranges):
+    range_server.max_concurrent = 3
+    res = _download(settings, range_server, connections=8)
+    assert _sha(res.files[0]) == hashlib.sha256(DATA).hexdigest()
+    assert range_server.refused >= 1 and range_server.peak <= 3
