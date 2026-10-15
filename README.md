@@ -30,16 +30,27 @@ uv sync
 uv run vidgrab doctor            # checks everything
 ```
 
+Then double-click `vidgrab.bat` once. That first start puts a **vidgrab**
+shortcut, with its icon, on your Desktop and in the Start menu. From then
+on, start vidgrab from those (pin it to the taskbar if you like). If you
+delete them, `uv run vidgrab shortcuts` or **Settings → Add shortcuts** brings
+them back.
+
 No Chrome? Run `uv run playwright install chromium`. The bundled Chromium
 can't decode H.264/AAC, though, so many players won't start and capture fails.
 
 ## Use
 
-Double-click **`vidgrab.bat`**. vidgrab starts in the system tray (no
-console window). Click the icon to open the web UI at http://127.0.0.1:8765;
-right-click it for the downloads folder, **Start with Windows**, and Quit.
-You get a Windows notification when downloads finish; a whole playlist
-finishing is one notification, not fifty.
+Click the **vidgrab** shortcut. vidgrab opens in its own window (an app
+window of Chrome or Edge: no tabs or address bar) and keeps running in the
+system tray when you close it, so downloads carry on. Clicking the shortcut
+again brings the same window back. Right-click the tray icon for the
+downloads folder, **Start with Windows** (starts quietly, without the
+window), and Quit. You get a Windows notification when downloads finish; a
+whole playlist finishing is one notification, not fifty.
+
+After a `git pull` that changes the packages (`uv.lock`), the next start
+installs them first by itself. `vidgrab.bat` still works, too.
 
 In the web UI:
 
@@ -49,7 +60,15 @@ In the web UI:
 * Paste a **playlist or channel** URL and each video becomes its own job
   (up to `VIDGRAB_MAX_PLAYLIST`).
 * Pasting something you've already downloaded at the same quality finishes
-  instantly as *Already downloaded*; **Download again** forces a fresh copy.
+  instantly as *Already downloaded*; **Download again** (in the ⋯ menu)
+  forces a fresh copy.
+* Each download shows a picture: the site's thumbnail while it downloads,
+  then a frame from the file itself. **Play** opens it in your video player.
+  **Search** finds old downloads by title, site or file name.
+* **Settings** (the gear): download folder, how many downloads run at once,
+  subtitles, cover art, ad blocking, appearance (light, dark or system),
+  Start with Windows, yt-dlp update checks. Changes that need a restart say
+  so, with a **Restart now** button; downloads in progress resume after it.
 
 Every file gets its **thumbnail as cover art**, **chapters**, **title /
 uploader / date** metadata, and **subtitles** (English by default) embedded
@@ -116,7 +135,9 @@ sniffed request. Full logs: `%LOCALAPPDATA%\vidgrab\logs\vidgrab.log`.
 
 ## Configuration
 
-Environment variables (all optional):
+Most people only need **Settings** in the app. Those are saved in
+`%LOCALAPPDATA%idgrab\settings.json`. Environment variables (all
+optional) win over Settings, and Settings shows which ones are set:
 
 | Variable | Default | |
 |---|---|---|
@@ -164,6 +185,8 @@ vidgrab/
   store.py      SQLite persistence (interrupted jobs resume on restart)
   api.py        FastAPI REST + WebSocket + security middleware
   tray.py       system-tray app, notifications, start with Windows
+  desktop.py    app window, Desktop/Start menu shortcuts, folder picker, play
+  icon.py       the app icon, drawn at any size (tray, .ico, web, extension)
   capture.py    turns what the browser extension saw into download candidates
   follow.py     follow the bytes: match played data to responses, plan and fetch the pieces
   sites.py      per-site memory of what worked
@@ -299,9 +322,8 @@ mid-stream quality switch, and a ClearKey EME page that must be refused.
   block headless Chrome. Try `--headed`, or `login` once in the profile.
 * Keep yt-dlp current. vidgrab checks once a day (one small request to
   GitHub) and shows a banner when a new version is out. **Update** records it
-  in `uv.lock`; it installs on the next start (`vidgrab.bat` runs `uv sync`), or
-  right away with **Restart now** in tray mode. Nothing installs without your
-  click. `VIDGRAB_CHECK_UPDATES=false` turns the check off. Click the yt-dlp
-  version in the header to check now.
+  in `uv.lock`; it installs on the next start, or right away with **Restart
+  now** in tray mode. Nothing installs without your click. Turn the check off
+  in Settings (or `VIDGRAB_CHECK_UPDATES=false`); **Check now** is there too.
 
 Only download content you have the right to download.

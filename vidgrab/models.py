@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -59,6 +60,10 @@ class Job:
     total_bytes: int | None = None
     method: str | None = None  # which resolver produced the file
     files: list[str] = field(default_factory=list)
+    # The site's thumbnail URL and the video's length, once known: the UI
+    # shows them while downloading (a finished file gets a frame of its own).
+    thumbnail: str | None = None
+    duration: float | None = None
     error: str | None = None
     # Machine-readable follow-up the UI can offer, e.g. "login".
     hint: str | None = None
@@ -66,6 +71,9 @@ class Job:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["status"] = self.status.value
+        if self.status is JobStatus.DONE and self.files:
+            # Moved or deleted since: the UI stops offering to play it.
+            d["missing"] = not any(os.path.exists(f) for f in self.files)
         return d
 
     @classmethod

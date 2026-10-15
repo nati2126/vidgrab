@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import threading
@@ -18,6 +19,7 @@ from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, VidgrabError
 from .models import Job, JobOptions, JobStatus
 from .pipeline import JobContext, PipelineResult, run_pipeline
+from .remux import media_duration
 from .sites import SiteMemory
 from .store import JobStore
 
@@ -352,6 +354,11 @@ class JobManager:
                 if result.entries:
                     self._expand_playlist(job, result)
                     continue
+                extra = {}
+                if job.duration is None and result.files and self.settings.ffmpeg:
+                    with contextlib.suppress(Exception):
+                        if d := await media_duration(self.settings.ffmpeg, Path(result.files[0])):
+                            extra["duration"] = d
                 self._finish(
                     job,
                     status=JobStatus.DONE,
@@ -360,6 +367,7 @@ class JobManager:
                     files=[str(f) for f in result.files],
                     method=result.method,
                     title=result.title or job.title,
+                    **extra,
                 )
                 log.info("Job %s done via %s: %s", job_id, result.method, result.files)
             finally:

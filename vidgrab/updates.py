@@ -1,8 +1,8 @@
 """yt-dlp update notifications (notify-only: nothing installs until the user clicks).
 
 Checking is one ~7 KB request to GitHub a day. "Update" only bumps yt-dlp in
-uv.lock; the new version is installed by the `uv sync` that runs when vidgrab
-starts (vidgrab.bat does it), so running downloads never see files change under
+uv.lock; the new version is installed by a `uv sync` once vidgrab has exited
+(see `restart_command`), so running downloads never see files change under
 them, and the update isn't undone by the next sync.
 """
 
@@ -175,12 +175,15 @@ class UpdateChecker:
         return self.state
 
 
-def restart_command(pid: int, project_dir: Path = PROJECT_DIR) -> list[str]:
+def restart_command(pid: int, project_dir: Path = PROJECT_DIR, *, background: bool = True) -> list[str]:
     """A detached helper that waits for process `pid` (this vidgrab) to exit,
     installs what uv.lock says (`uv sync`; vidgrab's files are no longer in
-    use by then), and starts the tray app again. Uses only the standard
-    library, so it never holds a package file uv needs to replace."""
+    use by then), and starts the tray app again: quietly (`background`) when
+    the UI is already open and reconnects by itself, else opening its window.
+    Uses only the standard library, so it never holds a package file uv needs
+    to replace."""
     tray = project_dir / ".venv" / "Scripts" / "vidgrab-tray.exe"
+    launch = [str(tray), "--background"] if background else [str(tray)]
     uv = shutil.which("uv") or "uv"
     code = (
         "import ctypes, subprocess, time\n"
@@ -188,14 +191,41 @@ def restart_command(pid: int, project_dir: Path = PROJECT_DIR) -> list[str]:
         "if h: ctypes.windll.kernel32.WaitForSingleObject(h, 120000)\n"
         "time.sleep(1)\n"
         f"subprocess.run([{uv!r}, 'sync', '--quiet'], cwd={str(project_dir)!r}, creationflags=0x08000000)\n"
-        f"subprocess.Popen([{str(tray)!r}], cwd={str(project_dir)!r})\n"
+        f"subprocess.Popen({launch!r}, cwd={str(project_dir)!r})\n"
     )
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     return [str(pythonw if pythonw.exists() else sys.executable), "-c", code]
 
 
-def spawn_restart(project_dir: Path = PROJECT_DIR) -> None:
+def spawn_restart(project_dir: Path = PROJECT_DIR, *, background: bool = True) -> None:
     import os
 
     flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen(restart_command(os.getpid(), project_dir), cwd=project_dir, creationflags=flags, close_fds=True)
+    subprocess.Popen(restart_command(os.getpid(), project_dir, background=background),
+                     cwd=project_dir, creationflags=flags, close_fds=True)
+
+
+def lock_changed(data_dir: Path, project_dir: Path = PROJECT_DIR) -> bool:
+    """True once after uv.lock changes (a `git pull`, an update), meaning the
+    installed packages may not match it and a `uv sync` is due. Remembers the
+    lock it last saw, so a failed sync never turns into a restart loop. Only
+    for a uv-managed checkout running from its own .venv."""
+    lock = project_dir / "uv.lock"
+    venv = (project_dir / ".venv").resolve()
+    if not lock.exists() or Path(sys.prefix).resolve() != venv or not shutil.which("uv"):
+        return False
+    stamp = data_dir / "synced-lock"
+    seen = stamp.read_text().strip() if stamp.exists() else None
+    digest = mark_synced(data_dir, project_dir)
+    # No stamp yet: whoever installed vidgrab just ran `uv sync`.
+    return seen is not None and seen != digest
+
+
+def mark_synced(data_dir: Path, project_dir: Path = PROJECT_DIR) -> str:
+    """Record uv.lock as installed (call before a restart that runs `uv sync`)."""
+    import hashlib
+
+    lock = project_dir / "uv.lock"
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else ""
+    (data_dir / "synced-lock").write_text(digest)
+    return digest

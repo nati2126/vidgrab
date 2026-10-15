@@ -5,7 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>vidgrab</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%233a57e8'/%3E%3Cpath d='M8 3.5v6.5m-3-3 3 3 3-3M4.5 12.5h7' stroke='white' stroke-width='1.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#3a57e8">
+<script>try { const t = localStorage.getItem('vg-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}</script>
 <style>
   /* ---------- tokens ---------- */
   :root {
@@ -20,8 +25,9 @@
     --r: 12px; --r-sm: 8px;
     --ease: cubic-bezier(.2, .7, .2, 1);
   }
+  /* Dark: when the system is dark (unless Settings says Light), or when Settings says Dark. */
   @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-theme=light]) {
       --bg: #0b0d11; --surface: #14171d; --surface-2: #181c23; --sunken: #0f1216;
       --text: #e8ebf0; --text-2: #a3acba; --text-3: #6f7888;
       --line: #232832; --line-2: #313744;
@@ -31,8 +37,24 @@
       --shadow: none;
       --shadow-lg: 0 24px 48px -12px rgba(0, 0, 0, .6);
       --tile-l: 20%; --tile-s: 35%; --tile-ink-l: 78%;
+      --toast-ok: #15803d; --toast-bad: #c42b2b;
+      color-scheme: dark;
     }
   }
+  :root[data-theme=dark] {
+    --bg: #0b0d11; --surface: #14171d; --surface-2: #181c23; --sunken: #0f1216;
+    --text: #e8ebf0; --text-2: #a3acba; --text-3: #6f7888;
+    --line: #232832; --line-2: #313744;
+    --accent: #7c90ff; --accent-hover: #93a3ff; --accent-text: #0a0f26; --accent-ink: #98a8ff; --accent-soft: #1b2246;
+    --ok: #4ade80; --ok-soft: rgba(74, 222, 128, .1); --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, .1);
+    --bad: #f87171; --bad-soft: rgba(248, 113, 113, .1);
+    --shadow: none;
+    --shadow-lg: 0 24px 48px -12px rgba(0, 0, 0, .6);
+    --tile-l: 20%; --tile-s: 35%; --tile-ink-l: 78%;
+    --toast-ok: #15803d; --toast-bad: #c42b2b;
+    color-scheme: dark;
+  }
+  :root[data-theme=light] { color-scheme: light; }
 
   /* ---------- base ---------- */
   * { box-sizing: border-box; }
@@ -154,27 +176,43 @@
   .jobs { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 
   /* ---------- job card ---------- */
-  .job { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; column-gap: 14px;
-         grid-template-areas: "tile head status" ". detail detail" ". actions actions";
-         padding: 14px 14px 12px 16px; background: var(--surface); border: 1px solid var(--line);
+  .job { display: grid; grid-template-columns: 136px minmax(0, 1fr) auto; column-gap: 16px;
+         grid-template-areas: "thumb head status" "thumb detail detail" "thumb actions actions";
+         grid-template-rows: auto auto 1fr;
+         padding: 12px 12px 12px 12px; background: var(--surface); border: 1px solid var(--line);
          border-radius: var(--r); box-shadow: var(--shadow); transition: border-color .2s;
          /* long histories: skip layout and paint for cards that are off screen */
-         content-visibility: auto; contain-intrinsic-size: auto 110px; }
+         content-visibility: auto; contain-intrinsic-size: auto 104px; }
+  .job:hover { border-color: var(--line-2); }
   .job.enter { animation: enter .35s var(--ease); }
   @keyframes enter { from { opacity: 0; transform: translateY(-4px); } }
   .job.flash-done { animation: flashok 1.4s var(--ease); }
   .job.flash-bad { animation: flashbad 1.4s var(--ease); }
   @keyframes flashok { 0%, 30% { border-color: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); } }
   @keyframes flashbad { 0%, 30% { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); } }
-  .tile { grid-area: tile; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px;
-          font-weight: 700; font-size: 16px; background: hsl(var(--h) var(--tile-s) var(--tile-l));
-          color: hsl(var(--h) 55% var(--tile-ink-l)); }
-  .tile .i { width: 18px; height: 18px; }
-  .head { grid-area: head; min-width: 0; align-self: center; }
+  .thumb { grid-area: thumb; align-self: start; position: relative; display: grid; place-items: center;
+           width: 136px; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; isolation: isolate;
+           font-weight: 700; font-size: 22px; background: hsl(var(--h) var(--tile-s) var(--tile-l));
+           color: hsl(var(--h) 55% var(--tile-ink-l)); }
+  .thumb .i { width: 22px; height: 22px; }
+  .thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: var(--sunken); }
+  .thumb .dur { position: absolute; right: 4px; bottom: 4px; padding: 1px 5px; border-radius: 4px; z-index: 1;
+                font-size: 11px; font-weight: 600; line-height: 16px; color: #fff; background: rgba(0, 0, 0, .78);
+                font-variant-numeric: tabular-nums; }
+  .thumb .play { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; padding: 0; border: 0;
+                 cursor: pointer; color: #fff; background: rgba(0, 0, 0, .0); transition: background .15s; }
+  .thumb .play span { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%;
+                      background: rgba(0, 0, 0, .55); opacity: 0; transform: scale(.85); transition: opacity .15s, transform .15s; }
+  .thumb .play .i { width: 18px; height: 18px; fill: currentColor; stroke: none; margin-left: 2px; }
+  .thumb .play:hover, .thumb .play:focus-visible { background: rgba(0, 0, 0, .25); }
+  .thumb .play:hover span, .thumb .play:focus-visible span { opacity: 1; transform: none; }
+  .thumb .play:focus-visible { outline-offset: -2px; }
+  .head { grid-area: head; min-width: 0; align-self: start; padding-top: 1px; }
   .title { font-weight: 600; font-size: 14.5px; line-height: 1.35; overflow-wrap: anywhere;
            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .title.pending { color: var(--text-2); font-weight: 500; }
   .meta { display: flex; align-items: center; flex-wrap: wrap; gap: 0 6px; margin-top: 2px; font-size: 12px; color: var(--text-3); }
+  .meta .gone { color: var(--warn); }
   .meta .via { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 11px; }
   .meta a { color: inherit; text-decoration: none; }
   .meta a:hover { color: var(--text); text-decoration: underline; }
@@ -314,8 +352,7 @@
            background: var(--text); color: var(--bg); border-radius: 10px; box-shadow: var(--shadow-lg); font-size: 13px;
            animation: toastin .25s var(--ease); }
   .toast .i { margin-top: 1px; }
-  .toast.bad .i { color: #ff8f8f; } .toast.ok .i { color: #5ee08f; }
-  @media (prefers-color-scheme: dark) { .toast.bad .i { color: #c42b2b; } .toast.ok .i { color: #15803d; } }
+  .toast.bad .i { color: var(--toast-bad, #ff8f8f); } .toast.ok .i { color: var(--toast-ok, #5ee08f); }
   .toast .m { flex: 1; overflow-wrap: anywhere; }
   .toast button { background: none; border: 0; color: inherit; opacity: .6; cursor: pointer; padding: 0; }
   .toast button:hover { opacity: 1; }
@@ -325,6 +362,60 @@
           backdrop-filter: blur(3px); pointer-events: none; }
   .drop div { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; color: var(--accent-ink); }
   .drop .i { width: 22px; height: 22px; }
+
+  /* ---------- job menu ---------- */
+  .menu { position: fixed; z-index: 25; min-width: 210px; padding: 5px; background: var(--surface);
+          border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-lg); animation: menuin .12s var(--ease); }
+  @keyframes menuin { from { opacity: 0; transform: translateY(-4px); } }
+  .menu button, .menu a { display: flex; align-items: center; gap: 10px; width: 100%; height: 32px; padding: 0 10px;
+                          border: 0; border-radius: 6px; background: none; color: var(--text); font: inherit; font-size: 13px;
+                          text-align: left; text-decoration: none; cursor: pointer; }
+  .menu button:hover, .menu a:hover, .menu button:focus-visible, .menu a:focus-visible { background: var(--sunken); outline: none; }
+  .menu .i { color: var(--text-3); }
+  .menu .danger { color: var(--bad); } .menu .danger .i { color: var(--bad); }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px 2px; }
+  .menu .info { padding: 6px 10px 4px; font-size: 11.5px; color: var(--text-3); overflow-wrap: anywhere; }
+  .menu .info code { font-size: 11px; color: var(--text-2); }
+
+  /* ---------- search ---------- */
+  .search { position: relative; display: flex; align-items: center; }
+  .search .i { position: absolute; left: 9px; width: 14px; height: 14px; color: var(--text-3); pointer-events: none; }
+  .search input { width: 200px; height: 34px; padding: 0 10px 0 30px; font: inherit; font-size: 13px; color: var(--text);
+                  background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--r-sm); }
+  .search input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+
+  /* ---------- header activity ---------- */
+  .pill.busy::before { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); animation: blink 1.4s infinite; }
+  .pill .nums { font-variant-numeric: tabular-nums; }
+  .dest .linkbtn { display: inline-flex; min-width: 0; padding: 0; border: 0; background: none; cursor: pointer; font: inherit; color: inherit; }
+  .dest .linkbtn:hover code { color: var(--text); text-decoration: underline; }
+  .change { padding: 0; border: 0; background: none; cursor: pointer; font: inherit; font-size: 12px; color: var(--accent-ink); }
+  .change:hover { text-decoration: underline; }
+
+  /* ---------- settings ---------- */
+  #setdlg { width: min(600px, calc(100vw - 32px)); }
+  .set-sec { padding: 4px 0 14px; }
+  .set-sec + .set-sec { border-top: 1px solid var(--line); padding-top: 14px; }
+  .set-sec h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); }
+  .set-row { display: flex; align-items: center; gap: 14px; padding: 8px 0; }
+  .set-row .txt { flex: 1; min-width: 0; }
+  .set-row .txt strong { display: block; font-weight: 600; font-size: 13.5px; }
+  .set-row .txt span { display: block; margin-top: 1px; font-size: 12.5px; color: var(--text-2); }
+  .set-row .lockd { font-size: 11.5px; color: var(--warn); }
+  .folder-row { display: flex; gap: 8px; margin-top: 6px; }
+  .folder-row input { flex: 1; min-width: 0; height: 34px; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+  .switch { position: relative; flex: none; width: 36px; height: 20px; }
+  .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; z-index: 1; }
+  .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--line-2); transition: background .15s; }
+  .switch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+                        background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .15s var(--ease); }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(16px); }
+  .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .switch input:disabled { cursor: default; } .switch input:disabled + span { opacity: .5; }
+  .seg.small button { height: 26px; padding: 0 9px; font-size: 12.5px; }
+  .set-note { margin-top: 10px; }
+  .about { font-size: 12px; color: var(--text-3); }
 
   /* ---------- responsive & motion ---------- */
   @media (max-width: 720px) {
@@ -337,13 +428,16 @@
     .controls { flex-wrap: wrap; }
     .controls .spacer { display: none; }
     .controls #go { flex: 1; }
-    .job { grid-template-columns: 34px minmax(0, 1fr); column-gap: 12px; padding: 12px;
-           grid-template-areas: "tile head" ". status" ". detail" ". actions"; }
-    .tile { width: 34px; height: 34px; font-size: 14px; }
+    .job { grid-template-columns: 104px minmax(0, 1fr); column-gap: 12px; padding: 10px;
+           grid-template-areas: "thumb head" "thumb status" "detail detail" "actions actions"; grid-template-rows: auto 1fr auto auto; }
+    .thumb { width: 104px; font-size: 18px; }
     .job { position: relative; }
     .head { padding-right: 26px; }
-    .side { justify-self: start; margin: 6px 0 0; }
-    .side .btn { position: absolute; top: 8px; right: 8px; }
+    .side { justify-self: start; align-self: end; margin: 6px 0 0; }
+    .side .btn { position: absolute; top: 6px; right: 6px; }
+    .toolbar .search { order: 3; flex: 1; }
+    .toolbar .search input { width: 100%; }
+    .toolbar #clear { order: 4; }
     .pk-head { flex-direction: column; }
     .pk-thumb { width: 100%; }
   }
@@ -358,7 +452,6 @@
   <header class="appbar">
     <div class="brand"><span class="mark" aria-hidden="true"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg></span>vidgrab</div>
     <span class="spacer"></span>
-    <button class="ver" id="ver" type="button" title="Check for yt-dlp updates" hidden></button>
     <span class="pill wait" id="conn" role="status">Connecting…</span>
     <button class="btn ghost sm" id="sitesbtn" type="button" title="What vidgrab remembers about each site">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span class="sites-label">Sites</span>
@@ -366,11 +459,14 @@
     <button class="btn ghost sm" id="signin" type="button" title="Open a browser window to sign in to a site (Reddit, Instagram, …)">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg><span class="signin-label">Sign in to a site</span>
     </button>
+    <button class="btn ghost icon" id="setbtn" type="button" title="Settings" aria-label="Settings">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    </button>
   </header>
 
   <div class="notices" id="notices"><div class="notice warn" id="offline" hidden>
-      <span class="msg"><strong>Can't reach vidgrab.</strong> If you quit it, start it again with <code>vidgrab.bat</code>. This page reconnects by itself.</span>
-    </div><div class="notice" id="updatebanner" hidden></div><div class="notice" id="loginbanner" hidden>
+      <span class="msg"><strong>Can't reach vidgrab.</strong> If you quit it, start it again from the <strong>vidgrab</strong> shortcut on your Desktop or Start menu. This page reconnects by itself.</span>
+    </div><div class="notice" id="restartbanner" hidden></div><div class="notice" id="updatebanner" hidden></div><div class="notice" id="loginbanner" hidden>
       <span class="pulse" aria-hidden="true"></span>
       <span class="msg"><strong>A sign-in window is open on this PC.</strong> Sign in (and pass any "are you human" check), then close the window. vidgrab keeps the session for future downloads.</span>
     </div></div>
@@ -406,7 +502,9 @@
   </form>
   <p class="dest" id="dest" hidden>
     <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-    <span style="white-space:nowrap">Saving to</span> <code id="dir"></code>
+    <span style="white-space:nowrap">Saving to</span>
+    <button class="linkbtn" id="opendir" type="button" title="Open this folder"><code id="dir"></code></button>
+    <button class="change" id="changedir" type="button">Change</button>
   </p>
 
   <div id="listarea" hidden>
@@ -418,6 +516,9 @@
         <button type="button" data-f="failed" aria-pressed="false">Failed <span class="n"></span></button>
       </div>
       <span class="spacer"></span>
+      <label class="search"><span class="sr-only">Search downloads</span>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" id="q" placeholder="Search" autocomplete="off" spellcheck="false"></label>
       <button class="btn ghost sm" id="clear" type="button">Clear finished</button>
     </div>
     <section class="section" id="sec-active"><h2>In progress <span id="n-active"></span></h2><ul class="jobs" id="active-list"></ul></section>
@@ -474,6 +575,65 @@
   <div class="dlg-foot"><button class="btn" type="button" data-close>Close</button></div>
 </dialog>
 
+<dialog id="setdlg" aria-labelledby="set-title">
+  <form id="setform" novalidate>
+    <div class="dlg-head"><h2 id="set-title">Settings</h2>
+      <button class="btn ghost icon" type="button" data-close aria-label="Close"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+    <div class="dlg-body">
+      <section class="set-sec">
+        <h3>Downloads</h3>
+        <label class="field-label" for="s-dir" style="margin-top:4px">Save videos to</label>
+        <div class="folder-row">
+          <input type="text" id="s-dir" spellcheck="false" autocomplete="off">
+          <button class="btn" type="button" id="s-browse">Browse…</button>
+        </div>
+        <div class="set-row">
+          <div class="txt"><strong>Downloads at the same time</strong><span>More finishes a long list sooner; fewer gives each one the full connection.</span></div>
+          <div class="seg small" id="s-jobs" role="radiogroup" aria-label="Downloads at the same time"></div>
+        </div>
+      </section>
+      <section class="set-sec">
+        <h3>Files</h3>
+        <label class="set-row"><div class="txt"><strong>Subtitles</strong><span>Add English subtitles to the file when the site has them.</span></div>
+          <span class="switch"><input type="checkbox" role="switch" id="s-subtitles"><span></span></span></label>
+        <label class="set-row"><div class="txt"><strong>Cover art, chapters and details</strong><span>Store the thumbnail, chapters, title and uploader in the file.</span></div>
+          <span class="switch"><input type="checkbox" role="switch" id="s-embed_extras"><span></span></span></label>
+      </section>
+      <section class="set-sec">
+        <h3>Pages</h3>
+        <label class="set-row"><div class="txt"><strong>Block ads</strong><span>Faster pages and fewer ads mistaken for the video, when vidgrab opens a page.</span></div>
+          <span class="switch"><input type="checkbox" role="switch" id="s-adblock"><span></span></span></label>
+      </section>
+      <section class="set-sec">
+        <h3>App</h3>
+        <div class="set-row">
+          <div class="txt"><strong>Appearance</strong></div>
+          <div class="seg small" id="s-theme" role="radiogroup" aria-label="Appearance">
+            <button type="button" data-v="system" aria-pressed="true">System</button>
+            <button type="button" data-v="light" aria-pressed="false">Light</button>
+            <button type="button" data-v="dark" aria-pressed="false">Dark</button>
+          </div>
+        </div>
+        <label class="set-row" id="s-autostart-row"><div class="txt"><strong>Start with Windows</strong><span>Waits quietly in the tray, ready for links from the browser extension.</span></div>
+          <span class="switch"><input type="checkbox" role="switch" id="s-autostart"><span></span></span></label>
+        <label class="set-row"><div class="txt"><strong>Tell me about yt-dlp updates</strong><span>Checks once a day. Updates fix sites that stopped working. <span id="s-ytdlp"></span></span></div>
+          <span class="switch"><input type="checkbox" role="switch" id="s-check_updates"><span></span></span></label>
+        <div class="set-row" id="s-shortcut-row">
+          <div class="txt"><strong>Shortcuts</strong><span>Put vidgrab on the Desktop and in the Start menu again.</span></div>
+          <button class="btn sm" type="button" id="s-shortcuts">Add shortcuts</button>
+        </div>
+      </section>
+      <div class="field-err" id="s-err" role="alert"></div>
+    </div>
+    <div class="dlg-foot">
+      <span class="lead about" id="s-about"></span>
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="menu" id="menu" role="menu" hidden></div>
 <div class="toasts" id="toasts"></div>
 <div class="sr-only" id="announce" aria-live="polite"></div>
 <div class="drop" id="drop" hidden><div><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg>Drop to add the link</div></div>
@@ -514,6 +674,11 @@ const ICONS = {
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8.5v.01"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  play: '<path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/>',
+  playo: '<circle cx="12" cy="12" r="9"/><path d="m10 8.5 5 3.5-5 3.5z"/>',
+  more: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',
 };
 const ic = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
@@ -590,15 +755,18 @@ function toast(msg, tone = 'bad') {
 const announce = (msg) => { $('#announce').textContent = ''; setTimeout(() => { $('#announce').textContent = msg; }, 50); };
 
 // ---------- job cards ----------
-const sig = (j) => [j.status, j.title, (j.files || []).join('|'), j.hint, j.error, j.method,
+const sig = (j) => [j.status, j.title, (j.files || []).join('|'), j.hint, j.error, j.method, j.thumbnail, j.duration, j.missing,
   ACTIVE.has(j.status) ? '' : j.message, j.options?.quality, j.total_bytes && !ACTIVE.has(j.status) ? j.total_bytes : ''].join('\u0001');
+const AUDIO_EXT = /\.(mp3|m4a|aac|opus|ogg|oga|flac|wav|weba)$/i;
+const ago = (t) => {
+  const s = Date.now() / 1000 - t;
+  return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+};
 
 const actBtn = (act, id, label, { cls = '', icon, i } = {}) =>
   `<button type="button" class="btn sm ${cls}" data-act="${act}" data-id="${id}"${i != null ? ` data-i="${i}"` : ''}>${icon ? ic(icon) : ''}${label}</button>`;
 const iconBtn = (act, id, label, icon, i) =>
   `<button type="button" class="btn ghost icon" data-act="${act}" data-id="${id}"${i != null ? ` data-i="${i}"` : ''} aria-label="${esc(label)}" title="${esc(label)}">${ic(icon)}</button>`;
-const saveLink = (j, i) =>
-  `<a class="btn ghost icon" href="/api/jobs/${j.id}/files/${i}${tokenQS}" download aria-label="Save a copy through the browser" title="Save a copy through the browser">${ic('save')}</a>`;
 
 function errBlock(j) {
   const e = j.error;
@@ -608,6 +776,23 @@ function errBlock(j) {
     <div class="errbox"><pre>${esc(e)}</pre>${iconBtn('copy', j.id, 'Copy error', 'copy')}</div></details>`;
 }
 
+// The picture on the left: a frame of the finished file, else the site's
+// thumbnail, else a coloured tile with the site's initial.
+function thumbHtml(j, { host, isList, q, playable }) {
+  const fallback = isList ? ic('list') : q === 'audio' ? ic('music') : esc((host.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase());
+  const local = j.status === 'done' && (j.files || []).length && !isList && !j.missing ? `/api/jobs/${j.id}/thumb${tokenQS}` : '';
+  const src = local || j.thumbnail || '';
+  const img = src ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"
+      data-alt="${local && j.thumbnail ? esc(j.thumbnail) : ''}" onerror="thumbFail(this)">` : '';
+  const dur = j.duration ? `<span class="dur">${fmtDur(j.duration)}</span>` : '';
+  const play = playable ? `<button type="button" class="play" data-act="open" data-id="${j.id}" data-i="0" aria-label="Play" title="Play">
+      <span>${ic('play')}</span></button>` : '';
+  return `<div class="thumb" style="--h:${hueOf(host)}">${fallback}${img}${dur}${play}</div>`;
+}
+function thumbFail(img) {
+  if (img.dataset.alt) { img.src = img.dataset.alt; img.dataset.alt = ''; } else img.remove();
+}
+
 function cardInner(j) {
   const st = STATUS[j.status] || { label: j.status, tone: '', icon: 'info' };
   const running = ACTIVE.has(j.status);
@@ -615,25 +800,27 @@ function cardInner(j) {
   const q = j.options?.quality || 'best';
   const isList = j.method === 'playlist';
   const files = j.files || [];
-  const via = j.method && !['playlist', 'already downloaded'].includes(j.method) ? j.method : '';
+  const done = j.status === 'done';
+  const playable = done && files.length >= 1 && !isList && !j.missing;
   const t = titleOf(j);
-  const tile = isList ? ic('list') : q === 'audio' ? ic('music') : esc((host.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase());
   const meta = [
     `<a href="${esc(j.url)}" target="_blank" rel="noreferrer noopener" title="${esc(j.url)}">${esc(host)}</a>`,
     !isList && `<span>${esc(qLabel(q))}</span>`,
-    via && `<span class="via">via ${esc(via)}</span>`,
+    done && j.missing ? `<span class="gone">File moved or deleted</span>`
+      : done && files.length === 1 && j.total_bytes && `<span>${fmtBytes(j.total_bytes)}</span>`,
+    !running && `<span data-ago="${j.updated_at}">${ago(j.updated_at)}</span>`,
   ].filter(Boolean).join('<span aria-hidden="true">·</span>');
 
   let detail = '';
   if (running) {
     detail = `<div class="bar" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>
       <div class="stats"><span class="msg"></span><span class="nums"></span></div>`;
-  } else if (j.status === 'done') {
+  } else if (done) {
     if (j.method === 'already downloaded') detail += `<p class="note">Already in your folder, so nothing was downloaded again.</p>`;
     else if (isList && j.message) detail += `<p class="note">${esc(j.message.replace(/^Playlist: q/, 'Q'))}. They're listed separately.</p>`;
-    detail += files.map((f, i) => `<div class="fileline">${ic('file')}<span class="fname" title="${esc(f)}">${esc(basename(f))}</span>
-        ${files.length === 1 && j.total_bytes ? `<span class="sz">${fmtBytes(j.total_bytes)}</span>` : ''}
-        ${files.length > 1 ? `<span class="acts">${iconBtn('reveal', j.id, 'Show in folder', 'folder', i)}${saveLink(j, i)}</span>` : ''}</div>`).join('');
+    if (files.length > 1)
+      detail += files.map((f, i) => `<div class="fileline">${ic(AUDIO_EXT.test(f) ? 'music' : 'file')}<span class="fname" title="${esc(f)}">${esc(basename(f))}</span>
+        <span class="acts">${iconBtn('open', j.id, 'Play', 'playo', i)}${iconBtn('reveal', j.id, 'Show in folder', 'folder', i)}</span></div>`).join('');
   } else if (j.status === 'drm') {
     detail = `<p class="note">This video is encrypted with DRM, which vidgrab doesn't download.</p>${j.error ? errBlock(j) : ''}`;
   } else if (j.status === 'failed') {
@@ -645,21 +832,65 @@ function cardInner(j) {
   if (running) A.push(actBtn('cancel', j.id, 'Cancel'));
   else {
     if (j.hint === 'login') A.push(actBtn('login', j.id, 'Sign in &amp; retry', { cls: 'primary', icon: 'login' }));
-    if (j.status === 'done' && files.length === 1) A.push(actBtn('reveal', j.id, 'Show in folder', { cls: 'soft', icon: 'folder', i: 0 }));
+    if (playable && files.length === 1) {
+      A.push(actBtn('open', j.id, 'Play', { cls: 'soft', icon: 'playo', i: 0 }));
+      A.push(actBtn('reveal', j.id, 'Show in folder', { cls: 'ghost', icon: 'folder', i: 0 }));
+    }
     if (j.status === 'failed' || j.status === 'cancelled')
       A.push(actBtn('retry', j.id, 'Retry', { cls: j.status === 'failed' && j.hint !== 'login' ? 'primary' : '', icon: 'retry' }));
   }
-  const end = [
-    !running && j.status === 'done' && files.length === 1 ? saveLink(j, 0) : '',
-    !running && j.status === 'done' && !isList ? iconBtn('retry', j.id, 'Download again', 'retry') : '',
-  ].join('');
 
-  return `<div class="tile" style="--h:${hueOf(host)}" aria-hidden="true">${tile}</div>
+  return thumbHtml(j, { host, isList, q, playable: playable && files.length === 1 }) + `
     <div class="head"><div class="title${t.pending ? ' pending' : ''}" title="${esc(t.text)}">${esc(t.text)}</div><div class="meta">${meta}</div></div>
-    <div class="side"><span class="status ${st.tone}">${ic(st.icon, st.spin ? 'spin' : '')}${esc(st.label)}</span>${iconBtn('remove', j.id, running ? 'Cancel and remove' : 'Remove from list', 'x')}</div>
+    <div class="side"><span class="status ${st.tone}">${ic(st.icon, st.spin ? 'spin' : '')}${esc(st.label)}</span>${iconBtn('menu', j.id, 'More', 'more')}</div>
     <div class="detail">${detail}</div>
-    <div class="actions">${A.join('')}${end ? `<span class="end">${end}</span>` : ''}</div>`;
+    <div class="actions">${A.join('')}</div>`;
 }
+
+// ---------- the ⋯ menu ----------
+const menu = $('#menu');
+let menuFor = null;
+function closeMenu() { if (!menu.hidden) { menu.hidden = true; menuFor?.setAttribute('aria-expanded', 'false'); menuFor = null; } }
+function openMenu(btn, j) {
+  if (menuFor === btn) { closeMenu(); return; }
+  closeMenu();
+  const running = ACTIVE.has(j.status), files = j.files || [];
+  const item = (act, label, icon, cls = '') =>
+    `<button type="button" role="menuitem" class="${cls}" data-act="${act}" data-id="${j.id}" data-i="0">${ic(icon)}${label}</button>`;
+  const via = j.method && !['playlist', 'already downloaded'].includes(j.method) ? j.method : '';
+  menu.innerHTML = [
+    j.status === 'done' && files.length === 1 && j.method !== 'playlist' && !j.missing &&
+      `<a role="menuitem" href="/api/jobs/${j.id}/files/0${tokenQS}" download>${ic('save')}Save a copy…</a>`,
+    !running && j.method !== 'playlist' && item('retry', j.status === 'done' ? 'Download again' : 'Retry', 'retry'),
+    item('copylink', 'Copy link', 'link'),
+    j.error && item('copy', 'Copy error', 'copy'),
+    '<hr>',
+    item('remove', running ? 'Cancel and remove' : 'Remove from list', 'x', running ? 'danger' : ''),
+    via && `<div class="info">Got it via <code>${esc(via)}</code></div>`,
+  ].filter(Boolean).join('');
+  menu.hidden = false;
+  menuFor = btn;
+  btn.setAttribute('aria-expanded', 'true');
+  const r = btn.getBoundingClientRect(), mw = menu.offsetWidth, mh = menu.offsetHeight;
+  const top = r.bottom + 4 + mh > innerHeight - 8 ? Math.max(8, r.top - mh - 4) : r.bottom + 4;
+  menu.style.top = top + 'px';
+  menu.style.left = Math.max(8, Math.min(r.right - mw, innerWidth - mw - 8)) + 'px';
+  menu.querySelector('button, a')?.focus();
+}
+document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !menu.contains(e.target) && e.target.closest('[data-act=menu]') !== menuFor) closeMenu(); });
+document.addEventListener('keydown', (e) => {
+  if (menu.hidden) return;
+  if (e.key === 'Escape') { const b = menuFor; closeMenu(); b?.focus(); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const items = [...menu.querySelectorAll('button, a')];
+    const k = items.indexOf(document.activeElement);
+    items[(k + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+    e.preventDefault();
+  }
+});
+addEventListener('scroll', closeMenu, { passive: true });
+addEventListener('resize', closeMenu);
+menu.addEventListener('click', (e) => { if (e.target.closest('a')) closeMenu(); });
 
 function patch(el, j) {
   if (!ACTIVE.has(j.status)) return;
@@ -704,7 +935,8 @@ function place(ul, list) {
     const f = flashes.get(j.id);
     if (f) { flashes.delete(j.id); c.el.classList.remove('enter'); void c.el.offsetWidth; c.el.classList.add('flash-' + f); }
     patch(c.el, j);
-    const visible = filter === 'all' || (filter === 'active' ? ACTIVE.has(j.status) : filter === 'done' ? j.status === 'done' : isFailed(j.status));
+    const visible = (filter === 'all' || (filter === 'active' ? ACTIVE.has(j.status) : filter === 'done' ? j.status === 'done' : isFailed(j.status)))
+      && (!query || [j.title, j.url, ...(j.files || []).map(basename)].some((s) => s && s.toLowerCase().includes(query)));
     c.el.hidden = !visible;
     if (ul.children[idx] !== c.el) ul.insertBefore(c.el, ul.children[idx] || null);
   });
@@ -733,6 +965,7 @@ function render() {
   $('#n-active').textContent = `· ${act.length}`;
   $('#n-done').textContent = `· ${fin.length}`;
   $('#nomatch').hidden = visA || visF;
+  $('#nomatch').textContent = query ? `Nothing matches "${$('#q').value.trim()}".` : 'Nothing here.';
   $('#listarea').hidden = !list.length;
   $('#empty').hidden = !!list.length;
   $('#clear').disabled = !fin.length;
@@ -741,7 +974,15 @@ function render() {
   const withP = act.filter((j) => j.progress != null);
   const p = withP.length ? Math.floor(withP.reduce((s, j) => s + j.progress, 0) / withP.length * 100) : null;
   document.title = act.length ? `${p != null ? p + '% · ' : ''}${act.length} active · vidgrab` : 'vidgrab';
+  activity = act;
+  setConn(connState);
 }
+
+let query = '';
+$('#q').addEventListener('input', () => { query = $('#q').value.trim().toLowerCase(); render(); });
+$('#q').addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#q').value) { e.stopPropagation(); $('#q').value = ''; query = ''; render(); } });
+// "5 min ago" keeps up without re-rendering cards.
+setInterval(() => { for (const s of document.querySelectorAll('[data-ago]')) s.textContent = ago(+s.dataset.ago); }, 30000);
 
 let renderQueued = false;
 const scheduleRender = () => { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } };
@@ -758,14 +999,21 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('button[data-act]');
   if (!b) return;
   const { act, id, i } = b.dataset;
-  if (act === 'copy') {
-    try { await navigator.clipboard.writeText(jobs.get(id)?.error || ''); toast('Error copied', 'ok'); } catch (err) { toast("Couldn't copy: " + err.message); }
+  if (act === 'menu') { const j = jobs.get(id); if (j) openMenu(b, j); return; }
+  if (menu.contains(b)) closeMenu();
+  if (act === 'copy' || act === 'copylink') {
+    const j = jobs.get(id);
+    try {
+      await navigator.clipboard.writeText((act === 'copy' ? j?.error : j?.url) || '');
+      toast(act === 'copy' ? 'Error copied' : 'Link copied', 'ok');
+    } catch (err) { toast("Couldn't copy: " + err.message); }
     return;
   }
   b.disabled = true;
   try {
     if (act === 'cancel') await api('POST', `/api/jobs/${id}/cancel`);
     else if (act === 'retry') await api('POST', `/api/jobs/${id}/retry`);
+    else if (act === 'open') await api('POST', `/api/jobs/${id}/files/${i}/open`);
     else if (act === 'reveal') await api('POST', `/api/jobs/${id}/files/${i}/reveal`);
     else if (act === 'login') { await api('POST', `/api/jobs/${id}/login`); setLoginOpen(true); }
     else if (act === 'remove') { await api('DELETE', `/api/jobs/${id}`); jobs.delete(id); scheduleRender(); }
@@ -1003,10 +1251,6 @@ const ROUTES = {
   bytes: "Follows the player's bytes, then downloads the pieces directly",
   capture: 'Records the player as it plays',
 };
-const ago = (t) => {
-  const s = Date.now() / 1000 - t;
-  return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
-};
 async function showSites() {
   const box = $('#sitelist');
   box.innerHTML = '';
@@ -1045,15 +1289,13 @@ function renderUpdates(u) {
   if (u) updates = u;
   u = updates;
   if (!u) return;
-  const ver = $('#ver');
-  ver.hidden = false;
-  ver.innerHTML = (u.checking ? ic('loader', 'spin') + ' ' : '') + 'yt-dlp ' + esc(u.running);
+  renderYtdlpLine();
   const b = $('#updatebanner');
   let html = '';
   if (u.applying) html = `${ic('loader', 'spin')}<span class="msg">Updating yt-dlp…</span>`;
   else if (u.restart_needed) html = `<span class="msg"><strong>yt-dlp ${esc(u.pending)}</strong> installs when vidgrab restarts.` +
       (u.can_restart ? ' Downloads in progress resume afterwards.</span><button class="btn primary sm" data-up="restart">Restart now</button>'
-                     : ' Quit vidgrab and start it again with vidgrab.bat.</span>');
+                     : ' Quit vidgrab and start it again.</span>');
   else if (u.available) html = `<span class="msg"><strong>yt-dlp ${esc(u.latest)} is available</strong> (you have ${esc(u.running)}). Updates fix sites that stopped working.</span>` +
       '<button class="btn ghost sm" data-up="dismiss">Later</button><button class="btn primary sm" data-up="apply">Update</button>';
   if (u.error && !u.checking) html += `<span class="msg err">${esc(u.error)}</span>`;
@@ -1061,11 +1303,19 @@ function renderUpdates(u) {
   b.innerHTML = html;
   b.hidden = !html || (dismissed && !u.restart_needed && !u.applying);
 }
-$('#ver').addEventListener('click', async () => {
+function renderYtdlpLine() {
+  const u = updates, el = $('#s-ytdlp');
+  if (!u || !el) return;
+  el.innerHTML = `You have yt-dlp ${esc(u.running)}. ` + (u.checking ? `${ic('loader', 'spin')} Checking…`
+    : `<button type="button" class="change" id="s-checknow" style="font-size:12.5px">Check now</button>`);
+}
+document.addEventListener('click', async (e) => {
+  if (!e.target.closest('#s-checknow')) return;
   try {
     const u = await api('POST', '/api/updates/check');
     renderUpdates(u);
     if (!u.available && !u.restart_needed && !u.error) toast(`yt-dlp ${u.running} is the latest version`, 'ok');
+    else if (u.available) toast(`yt-dlp ${u.latest} is available. See the banner on the main page.`, 'ok');
   } catch (err) { toast(err.message); }
 });
 $('#updatebanner').addEventListener('click', async (e) => {
@@ -1088,11 +1338,23 @@ $('#updatebanner').addEventListener('click', async (e) => {
 });
 
 // ---------- live connection ----------
-let retryMs = 500, offlineTimer = null;
+let retryMs = 500, offlineTimer = null, connState = 'connecting', activity = [], pageBuild = null;
+// The pill says what's going on: the connection when it's down, else the
+// downloads in progress and their combined speed, else nothing.
 function setConn(state) {
+  connState = state;
   const c = $('#conn');
-  c.className = 'pill ' + (state === 'live' ? 'on' : 'wait');
-  c.textContent = state === 'live' ? 'Live' : state === 'connecting' ? 'Connecting…' : 'Reconnecting…';
+  if (state !== 'live') {
+    c.hidden = false;
+    c.className = 'pill wait';
+    c.textContent = state === 'connecting' ? 'Connecting…' : 'Reconnecting…';
+    return;
+  }
+  c.hidden = !activity.length;
+  if (!activity.length) return;
+  const speed = activity.reduce((s, j) => s + (j.status === 'downloading' && j.speed ? j.speed : 0), 0);
+  c.className = 'pill busy';
+  c.innerHTML = `${activity.length} active${speed ? ` · <span class="nums">${fmtBytes(speed)}/s</span>` : ''}`;
 }
 function connect() {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/events${tokenQS}`);
@@ -1102,7 +1364,10 @@ function connect() {
   };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.type === 'snapshot') { jobs.clear(); for (const j of m.jobs) jobs.set(j.id, j); setLoginOpen(!!m.login_open); renderUpdates(m.updates); }
+    if (m.type === 'snapshot') {
+      if (m.build && pageBuild && m.build !== pageBuild) { location.reload(); return; }
+      pageBuild = m.build;
+      jobs.clear(); for (const j of m.jobs) jobs.set(j.id, j); setLoginOpen(!!m.login_open); renderUpdates(m.updates); }
     else if (m.type === 'updates') renderUpdates(m.updates);
     else if (m.type === 'login') { setLoginOpen(m.open); if (m.error) toast('Sign-in window: ' + m.error); }
     else if (m.type === 'job') {
@@ -1124,12 +1389,115 @@ function connect() {
   };
 }
 
-api('GET', '/api/settings').then((s) => {
+// ---------- settings ----------
+let cfg = null;
+const PREF_SWITCHES = ['subtitles', 'embed_extras', 'adblock', 'check_updates'];
+const ENV_NAMES = { download_dir: 'VIDGRAB_DOWNLOAD_DIR', max_concurrent_jobs: 'VIDGRAB_MAX_JOBS', subtitles: 'VIDGRAB_SUB_LANGS',
+                    embed_extras: 'VIDGRAB_EMBED', adblock: 'VIDGRAB_ADBLOCK', check_updates: 'VIDGRAB_CHECK_UPDATES' };
+
+function applySettings(s) {
+  cfg = s;
   $('#dir').textContent = s.download_dir;
   $('#dir').title = s.download_dir;
   $('#dest').hidden = false;
+  $('#opendir').disabled = !s.local;
   maxJobs = s.max_concurrent_jobs;
-}).catch(() => {});
+  const b = $('#restartbanner');
+  b.hidden = !s.restart_needed;
+  if (s.restart_needed) b.innerHTML = `<span class="msg"><strong>Your new settings apply after a restart.</strong> Downloads in progress pick up where they left off.</span>` +
+    (s.can_restart ? '<button class="btn primary sm" type="button" data-restart>Restart now</button>' : '<span class="msg">Quit vidgrab and start it again.</span>');
+}
+const loadSettings = () => api('GET', '/api/settings').then(applySettings).catch(() => {});
+
+$('#restartbanner').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-restart]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await api('POST', '/api/restart');
+    $('#restartbanner').innerHTML = `${ic('loader', 'spin')}<span class="msg">Restarting… this page reconnects by itself.</span>`;
+  } catch (err) { toast(err.message); btn.disabled = false; }
+});
+
+function theme() { try { return localStorage.getItem('vg-theme') || 'system'; } catch (e) { return 'system'; } }
+function setTheme(t) {
+  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem('vg-theme', t); } catch (e) {}
+  for (const b of $('#s-theme').children) b.setAttribute('aria-pressed', String(b.dataset.v === t));
+}
+$('#s-theme').addEventListener('click', (e) => { const b = e.target.closest('button[data-v]'); if (b) setTheme(b.dataset.v); });
+
+const setdlg = $('#setdlg');
+let pickJobs = 3;
+function setJobs(n) {
+  pickJobs = n;
+  for (const b of $('#s-jobs').children) b.setAttribute('aria-pressed', String(+b.dataset.v === n));
+}
+$('#s-jobs').addEventListener('click', (e) => { const b = e.target.closest('button[data-v]'); if (b && !b.disabled) setJobs(+b.dataset.v); });
+
+async function openSettings(focus) {
+  await loadSettings();
+  if (!cfg) { toast("Couldn't load settings"); return; }
+  const s = cfg.saved, locked = new Set(cfg.locked);
+  $('#s-err').textContent = '';
+  $('#s-dir').value = s.download_dir;
+  $('#s-dir').disabled = locked.has('download_dir');
+  $('#s-browse').hidden = !cfg.local;
+  $('#s-browse').disabled = locked.has('download_dir');
+  $('#s-jobs').innerHTML = Array.from({ length: cfg.max_jobs_limit }, (_, k) =>
+    `<button type="button" data-v="${k + 1}" ${locked.has('max_concurrent_jobs') ? 'disabled' : ''}>${k + 1}</button>`).join('');
+  setJobs(s.max_concurrent_jobs);
+  for (const k of PREF_SWITCHES) { const el = $('#s-' + k); el.checked = !!s[k]; el.disabled = locked.has(k); }
+  for (const el of setdlg.querySelectorAll('.lockd')) el.remove();
+  for (const k of locked) {
+    const where = k === 'download_dir' ? $('label[for=s-dir]')
+      : $('#s-' + (k === 'max_concurrent_jobs' ? 'jobs' : k)).closest('.set-row').querySelector('.txt strong');
+    where?.insertAdjacentHTML('beforeend', ` <span class="lockd">set by ${ENV_NAMES[k]}</span>`);
+  }
+  $('#s-autostart-row').hidden = !(cfg.autostart.available && cfg.local);
+  $('#s-autostart').checked = cfg.autostart.enabled;
+  $('#s-shortcut-row').hidden = !(cfg.autostart.available && cfg.local);
+  setTheme(theme());
+  renderYtdlpLine();
+  $('#s-about').textContent = `vidgrab ${cfg.version}`;
+  setdlg.showModal();
+  (focus ? $(focus) : $('[data-close]', setdlg))?.focus();
+}
+$('#setbtn').addEventListener('click', () => openSettings());
+$('#changedir').addEventListener('click', () => openSettings('#s-dir'));
+$('#opendir').addEventListener('click', () => api('POST', '/api/open-folder').catch((err) => toast(err.message)));
+
+$('#s-browse').addEventListener('click', async () => {
+  const b = $('#s-browse');
+  b.disabled = true;
+  try {
+    const r = await api('POST', '/api/settings/pick-folder', { start: $('#s-dir').value });
+    if (r?.path) $('#s-dir').value = r.path;
+  } catch (err) { $('#s-err').textContent = err.message; }
+  finally { b.disabled = false; }
+});
+$('#s-autostart').addEventListener('change', async (e) => {
+  const el = e.target;
+  try { applySettings(await api('POST', '/api/settings/autostart', { enabled: el.checked })); }
+  catch (err) { el.checked = !el.checked; $('#s-err').textContent = err.message; }
+});
+$('#s-shortcuts').addEventListener('click', async () => {
+  try { await api('POST', '/api/settings/shortcuts'); toast('Shortcuts added to the Desktop and Start menu', 'ok'); }
+  catch (err) { $('#s-err').textContent = err.message; }
+});
+$('#setform').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = { download_dir: $('#s-dir').value.trim(), max_concurrent_jobs: pickJobs };
+  for (const k of PREF_SWITCHES) body[k] = $('#s-' + k).checked;
+  for (const k of cfg.locked) delete body[k];
+  try {
+    applySettings(await api('PUT', '/api/settings', body));
+    setdlg.close();
+    if (!cfg.restart_needed) toast('Settings saved', 'ok');
+  } catch (err) { $('#s-err').textContent = err.message; }
+});
+
+loadSettings();
 onInput();
 render();
 connect();

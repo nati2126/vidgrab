@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -22,8 +23,19 @@ def job(status: JobStatus, title: str, method: str | None = "yt-dlp", error: str
 def test_icon_renders():
     img = tray.make_icon()
     assert img.size == (64, 64) and img.mode == "RGBA"
-    assert img.getpixel((32, 2))[:3] == (37, 99, 235)  # blue tile
-    assert img.getpixel((32, 20))[:3] == (255, 255, 255)  # white arrow shaft
+    r, g, b, a = img.getpixel((32, 3))
+    assert b > 200 and r < 110 and a == 255  # blue tile
+    assert img.getpixel((32, 24))[:3] == (255, 255, 255)  # white arrow shaft
+    assert img.getpixel((0, 0))[3] < 40  # rounded corner: transparent
+
+
+def test_icon_file_holds_every_size(tmp_path):
+    from PIL import Image
+
+    from vidgrab.icon import ICO_SIZES, save_ico
+
+    with Image.open(save_ico(tmp_path / "v.ico")) as ico:
+        assert {s[0] for s in ico.info["sizes"]} == set(ICO_SIZES)
 
 
 def test_summarize():
@@ -62,6 +74,34 @@ def test_autostart_roundtrip():
 def test_launch_command_points_at_this_install():
     cmd = tray.launch_command()
     assert "vidgrab-tray.exe" in cmd or "-m vidgrab tray" in cmd
+    assert cmd.endswith("--background")  # starting with Windows doesn't pop the window up
+
+
+def test_only_vidgrabs_own_app_window_is_reused():
+    from vidgrab.desktop import is_app_window_title
+
+    assert is_app_window_title("vidgrab")
+    assert is_app_window_title("45% · 2 active · vidgrab")
+    assert not is_app_window_title("vidgrab - Google Chrome")  # a tab in a normal window
+    assert not is_app_window_title("nati/vidgrab: Self-hosted video downloader")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows shortcuts")
+def test_shortcut_points_at_the_launcher_with_the_icon(tmp_path):
+    from vidgrab import desktop
+
+    link = tmp_path / "Desktop" / "vidgrab.lnk"
+    assert desktop.install_shortcuts(tmp_path, links=[link]) == [link]
+    assert link.exists() and (tmp_path / "vidgrab.ico").exists()
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{link}'); $s.TargetPath; $s.IconLocation"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    target, _ = desktop.launcher()
+    assert out[0].lower() == target.lower()
+    assert out[1].lower().startswith(str(tmp_path / "vidgrab.ico").lower())
+    assert desktop.remove_shortcuts([link]) == [link] and not link.exists()
 
 
 def _free_port() -> int:

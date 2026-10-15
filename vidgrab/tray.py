@@ -21,45 +21,40 @@ NOTIFY_BATCH_SECONDS = 2.0  # a finished playlist becomes one notification, not 
 
 
 def make_icon(size: int = 64):
-    """The tray icon, drawn at runtime: a download arrow on a blue tile."""
-    from PIL import Image, ImageDraw
+    """The tray icon: vidgrab's icon (a download arrow on a blue tile)."""
+    from .icon import draw
 
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    s = size / 16
-    d.rounded_rectangle([0, 0, size - 1, size - 1], radius=int(3 * s), fill=(37, 99, 235, 255))
-    w = max(2, int(1.8 * s))
-    white = (255, 255, 255, 255)
-    d.line([(8 * s, 3 * s), (8 * s, 10 * s)], fill=white, width=w)
-    d.line([(5 * s, 7 * s), (8 * s, 10.2 * s), (11 * s, 7 * s)], fill=white, width=w, joint="curve")
-    d.line([(4 * s, 13 * s), (12 * s, 13 * s)], fill=white, width=w)
-    return img
+    return draw(size)
 
 
 # ---- start with Windows ------------------------------------------------------
 
 def launch_command() -> str:
     """How Windows should start vidgrab at login: the console-less launcher if
-    it exists, else pythonw running this module."""
+    it exists, else pythonw running this module. Quietly, into the tray,
+    without opening its window."""
     scripts = Path(sys.executable).parent
     exe = scripts / "vidgrab-tray.exe"
     if exe.exists():
-        return f'"{exe}"'
+        return f'"{exe}" --background'
     pythonw = scripts / "pythonw.exe"
-    return f'"{pythonw if pythonw.exists() else sys.executable}" -m vidgrab tray'
+    return f'"{pythonw if pythonw.exists() else sys.executable}" -m vidgrab tray --background'
 
 
 def autostart_enabled(name: str = APP_NAME) -> bool:
+    return _autostart_command(name) is not None
+
+
+def _autostart_command(name: str = APP_NAME) -> str | None:
     if sys.platform != "win32":
-        return False
+        return None
     import winreg
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            winreg.QueryValueEx(key, name)
-            return True
+            return str(winreg.QueryValueEx(key, name)[0])
     except FileNotFoundError:
-        return False
+        return None
 
 
 def set_autostart(enabled: bool, name: str = APP_NAME, command: str | None = None) -> None:
@@ -179,20 +174,33 @@ def build_menu(open_ui, open_folder, toggle_autostart, quit_app):
     )
 
 
-def run(settings: Settings) -> int:
+def run(settings: Settings, background: bool = False) -> int:
+    """Start vidgrab in the tray and open its window (not when `background`:
+    starting with Windows). If it's already running, just show the window."""
     import time
 
     import pystray
 
-    from .api import open_in_browser
-    from .reveal import reveal
     from .cli import _server_url
+    from .desktop import ensure_shortcuts_once, open_app
+    from .reveal import reveal
+    from . import updates
 
     url = f"http://127.0.0.1:{settings.port}"
     if _server_url(settings):
         # Already running (tray or `vidgrab serve`): just bring up the UI.
-        open_in_browser(url)
+        if not background:
+            open_app(url)
         return 0
+
+    if updates.lock_changed(settings.data_dir):
+        # uv.lock changed since the last start (a `git pull`): install it
+        # first. The helper waits for us to exit, syncs, and starts us again.
+        log.info("uv.lock changed; syncing packages before starting")
+        updates.spawn_restart(background=background)
+        return 0
+    if autostart_enabled() and "--background" not in _autostart_command():
+        set_autostart(True)  # an older entry opened the window at every login
 
     icon = pystray.Icon(APP_NAME, make_icon(), "vidgrab")
     notifier = Notifier(lambda message, title: icon.notify(message, title))
@@ -200,9 +208,8 @@ def run(settings: Settings) -> int:
     def restart() -> None:
         # Helper waits for us to exit, runs `uv sync` (installs the new
         # yt-dlp), and starts the tray again.
-        from .updates import spawn_restart
-
-        spawn_restart()
+        updates.mark_synced(settings.data_dir)
+        updates.spawn_restart()
         icon.visible = False
         icon.stop()  # run() then stops the server and the process exits
 
@@ -217,7 +224,7 @@ def run(settings: Settings) -> int:
         return 1
 
     def open_ui(_icon=None, _item=None) -> None:
-        open_in_browser(url)
+        open_app(url)
 
     def open_folder(_icon=None, _item=None) -> None:
         settings.download_dir.mkdir(parents=True, exist_ok=True)
@@ -238,8 +245,10 @@ def run(settings: Settings) -> int:
 
     def on_ready(ic) -> None:
         ic.visible = True
-        ic.notify("Running in the tray. Click the icon to open it.", "vidgrab")
+        if not background:
+            open_app(url)
 
+    ensure_shortcuts_once(settings.data_dir)
     log.info("Tray started; UI at %s", url)
     icon.run(setup=on_ready)
     if server.is_alive():
@@ -254,7 +263,7 @@ def main() -> int:
     settings = Settings.from_env()
     settings.ensure_dirs()
     setup_logging(settings)
-    return run(settings)
+    return run(settings, background="--background" in sys.argv[1:])
 
 
 if __name__ == "__main__":

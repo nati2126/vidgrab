@@ -194,6 +194,21 @@ def cmd_login(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_shortcuts(args: argparse.Namespace, settings: Settings) -> int:
+    from .desktop import install_shortcuts, remove_shortcuts
+
+    try:
+        paths = remove_shortcuts() if args.remove else install_shortcuts(settings.data_dir)
+    except OSError as e:
+        print(e, file=sys.stderr)
+        return 1
+    for p in paths:
+        print(("Removed " if args.remove else "Made ") + str(p))
+    if not paths:
+        print("No vidgrab shortcuts found.")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
     import subprocess
 
@@ -261,8 +276,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--headed", action="store_true", help="show the browser window (debugging)")
     p.set_defaults(func=cmd_serve)
 
-    p = sub.add_parser("tray", help="run in the system tray with notifications (what vidgrab.bat starts)")
-    p.set_defaults(func=lambda a, s: __import__("vidgrab.tray", fromlist=["run"]).run(s))
+    p = sub.add_parser("tray", help="run in the system tray with notifications (what the vidgrab shortcut starts)")
+    p.add_argument("--background", action="store_true", help="don't open the window (starting with Windows)")
+    p.set_defaults(func=lambda a, s: __import__("vidgrab.tray", fromlist=["run"]).run(s, background=a.background))
+
+    p = sub.add_parser("shortcuts", help="add vidgrab to the Desktop and Start menu (or --remove)")
+    p.add_argument("--remove", action="store_true")
+    p.set_defaults(func=cmd_shortcuts)
 
     p = sub.add_parser("get", help="download URLs from the command line")
     p.add_argument("urls", nargs="+")

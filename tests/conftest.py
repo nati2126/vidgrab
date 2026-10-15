@@ -19,7 +19,7 @@ PAGES = Path(__file__).parent / "pages"
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     s = replace(
-        Settings.from_env(),
+        Settings.from_env(prefs=False),  # never the real settings.json
         data_dir=tmp_path / "data",
         download_dir=tmp_path / "downloads",
         browser_timeout=20.0,

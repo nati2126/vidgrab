@@ -124,19 +124,32 @@ class Settings:
         for d in (self.data_dir, self.download_dir, self.tmp_dir, self.log_dir, self.profile_dir):
             d.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def prefs_path(self) -> Path:
+        return self.data_dir / "settings.json"
+
     @classmethod
-    def from_env(cls) -> Settings:
+    def from_env(cls, *, prefs: bool = True) -> Settings:
+        """Defaults, overridden by what the user saved in Settings (the
+        data dir's settings.json), overridden by VIDGRAB_* variables."""
         channel = _env("BROWSER_CHANNEL")
         if channel is None:
             channel = _detect_browser_channel()
         elif channel.lower() in {"chromium", "bundled", "none"}:
             channel = None
+        data_dir = Path(_env("DATA_DIR") or _default_data_dir())
+        saved = load_prefs(data_dir / "settings.json") if prefs else {}
+
+        def pick(key: str, default):
+            return saved[key] if key in saved and not env_locked(key) else default
+
+        sub_langs = _env("SUB_LANGS", "en.*,-live_chat") if _env("SUB_LANGS") != "none" else ""
         return cls(
-            data_dir=Path(_env("DATA_DIR") or _default_data_dir()),
-            download_dir=Path(_env("DOWNLOAD_DIR") or _default_download_dir()),
+            data_dir=data_dir,
+            download_dir=Path(_env("DOWNLOAD_DIR") or pick("download_dir", None) or _default_download_dir()),
             host=_env("HOST", "127.0.0.1"),
             port=int(_env("PORT", "8765")),
-            max_concurrent_jobs=max(1, int(_env("MAX_JOBS", "3"))),
+            max_concurrent_jobs=max(1, int(_env("MAX_JOBS") or pick("max_concurrent_jobs", 3))),
             connections=max(1, int(_env("CONNECTIONS", "8"))),
             browser_timeout=float(_env("BROWSER_TIMEOUT", "45")),
             capture_timeout=float(_env("CAPTURE_TIMEOUT", str(3 * 60 * 60))),
@@ -145,10 +158,81 @@ class Settings:
             browser_channel=channel,
             cookies_from_browser=_env("COOKIES_FROM_BROWSER"),
             ffmpeg_path=_env("FFMPEG"),
-            embed_extras=_env_bool("EMBED", True),
-            sub_langs=_env("SUB_LANGS", "en.*,-live_chat") if _env("SUB_LANGS") != "none" else "",
+            embed_extras=_env_bool("EMBED", pick("embed_extras", True)),
+            sub_langs=sub_langs if pick("subtitles", True) else "",
             max_playlist_items=max(1, int(_env("MAX_PLAYLIST", "500"))),
-            check_updates=_env_bool("CHECK_UPDATES", True),
-            adblock=_env_bool("ADBLOCK", True),
+            check_updates=_env_bool("CHECK_UPDATES", pick("check_updates", True)),
+            adblock=_env_bool("ADBLOCK", pick("adblock", True)),
             api_token=_env("API_TOKEN"),
         )
+
+
+# ---- what the user changes in Settings ----------------------------------------------
+
+# Saved setting -> the VIDGRAB_* variable that overrides it.
+PREFS = {
+    "download_dir": "DOWNLOAD_DIR",
+    "max_concurrent_jobs": "MAX_JOBS",
+    "subtitles": "SUB_LANGS",
+    "embed_extras": "EMBED",
+    "adblock": "ADBLOCK",
+    "check_updates": "CHECK_UPDATES",
+}
+MAX_JOBS_LIMIT = 6
+
+
+def env_locked(key: str) -> bool:
+    """Set by an environment variable, which wins over the saved value."""
+    return _env(PREFS[key]) is not None
+
+
+def load_prefs(path: Path) -> dict:
+    import json
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    try:
+        return validate_prefs({k: v for k, v in data.items() if k in PREFS})
+    except ValueError:
+        return {}
+
+
+def validate_prefs(data: dict) -> dict:
+    """Check and normalize settings sent by the UI; raises ValueError."""
+    out: dict = {}
+    for key, value in data.items():
+        if key not in PREFS:
+            raise ValueError(f"unknown setting: {key}")
+        if key == "download_dir":
+            p = Path(str(value)).expanduser()
+            if not str(value).strip() or not p.is_absolute():
+                raise ValueError("Choose a full folder path, like C:\\Users\\you\\Videos")
+            out[key] = str(p)
+        elif key == "max_concurrent_jobs":
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_JOBS_LIMIT:
+                raise ValueError(f"Downloads at the same time must be 1 to {MAX_JOBS_LIMIT}")
+            out[key] = value
+        else:
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false")
+            out[key] = value
+    return out
+
+
+def save_prefs(path: Path, changes: dict) -> dict:
+    """Merge `changes` into the saved settings; returns everything saved."""
+    import json
+
+    changes = validate_prefs(changes)
+    if "download_dir" in changes:
+        Path(changes["download_dir"]).mkdir(parents=True, exist_ok=True)
+    saved = {**load_prefs(path), **changes}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return saved

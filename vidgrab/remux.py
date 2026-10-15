@@ -152,3 +152,23 @@ async def media_duration(ffmpeg: str, path: Path) -> float | None:
         return float(json.loads(out or b"{}")["format"]["duration"])
     except (KeyError, ValueError, TypeError):
         return None
+
+
+async def snapshot(ffmpeg: str, src: Path, dest: Path, width: int = 480) -> Path | None:
+    """A JPEG of one frame, a tenth of the way in (past most intros), for the
+    UI's thumbnail. For audio, its embedded cover art. None if there's no picture."""
+    duration = await media_duration(ffmpeg, src)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.stem + ".partial.jpg")
+    starts = [f"{min(duration * 0.1, 60):.2f}"] if duration and duration > 2 else []
+    for seek in [*(["-ss", s] for s in starts), []]:  # a frame in, else the first (or the cover)
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *seek, "-i", str(src),
+            "-map", "0:v:0", "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "4", str(tmp),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, **_NO_WINDOW,
+        )
+        if await proc.wait() == 0 and tmp.exists() and tmp.stat().st_size:
+            tmp.replace(dest)
+            return dest
+    tmp.unlink(missing_ok=True)
+    return None

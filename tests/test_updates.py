@@ -131,3 +131,49 @@ def test_update_and_restart_endpoints(settings, monkeypatch):
             time.sleep(0.05)
     assert restarted == [True]
     store.close()
+
+
+def test_restart_helper_starts_quietly_unless_asked_to_show_the_window(tmp_path):
+    assert "'--background'" in updates.restart_command(1, tmp_path)[-1]
+    assert "--background" not in updates.restart_command(1, tmp_path, background=False)[-1]
+
+
+def test_a_changed_lock_asks_for_one_sync(tmp_path, monkeypatch):
+    project, data = tmp_path / "proj", tmp_path / "data"
+    (project / ".venv").mkdir(parents=True)
+    data.mkdir()
+    (project / "uv.lock").write_text(LOCK.format(v="2026.01.01"))
+    monkeypatch.setattr(updates.sys, "prefix", str(project / ".venv"))
+    monkeypatch.setattr(updates.shutil, "which", lambda name: "uv")
+
+    assert updates.lock_changed(data, project) is False  # first start: just installed
+    assert updates.lock_changed(data, project) is False
+    (project / "uv.lock").write_text(LOCK.format(v="2026.02.02"))  # a git pull
+    assert updates.lock_changed(data, project) is True
+    assert updates.lock_changed(data, project) is False  # once, even if that sync failed
+
+    (project / "uv.lock").write_text(LOCK.format(v="2026.03.03"))  # an in-app update...
+    updates.mark_synced(data, project)  # ...whose restart syncs it
+    assert updates.lock_changed(data, project) is False
+
+
+def test_lock_check_is_off_outside_a_uv_checkout(tmp_path, monkeypatch):
+    (tmp_path / "uv.lock").write_text("x")
+    monkeypatch.setattr(updates.sys, "prefix", str(tmp_path / "elsewhere"))
+    assert updates.lock_changed(tmp_path, tmp_path) is False
+
+
+def test_app_icon_and_manifest_are_served(settings):
+    from tests.test_jobs import FakeBrowser, make_runner
+
+    store = JobStore(settings.db_path)
+    m = JobManager(settings, store, FakeBrowser(), runner=make_runner(settings, {}))
+    with TestClient(create_app(settings, manager=m), base_url="http://127.0.0.1") as client:
+        man = client.get("/manifest.webmanifest").json()
+        assert man["display"] == "standalone"
+        for i in man["icons"]:
+            r = client.get(i["src"])
+            assert r.status_code == 200 and r.content.startswith(b"\x89PNG")
+        assert client.get("/icon.svg").text.startswith("<svg")
+        assert client.get("/icon-999.png").status_code == 404
+    store.close()

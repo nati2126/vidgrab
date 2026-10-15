@@ -153,7 +153,10 @@ def build_options(
     subtitles: bool = True,
     impersonate: bool = False,
 ) -> dict[str, Any]:
+    described = False
+
     def progress_hook(d: dict[str, Any]) -> None:
+        nonlocal described
         if cancel.is_set():
             raise JobCancelled()
         if d["status"] == "downloading":
@@ -165,6 +168,13 @@ def build_options(
             elif d.get("fragment_count") and d.get("fragment_index") is not None:
                 progress = min(1.0, d["fragment_index"] / d["fragment_count"])
             info = d.get("info_dict") or {}
+            if not described:
+                # The title and picture show up while it downloads, not only at the end.
+                described = True
+                about = {"thumbnail": info.get("thumbnail"), "duration": info.get("duration")}
+                if not title and info.get("title"):
+                    about["title"] = info["title"]
+                report(**{k: v for k, v in about.items() if v})
             what = "audio" if info.get("vcodec") == "none" else "video"
             report(
                 status=JobStatus.DOWNLOADING,
