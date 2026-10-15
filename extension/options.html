@@ -4,20 +4,28 @@
 <meta charset="utf-8">
 <title>Send to vidgrab: options</title>
 <style>
-  :root { --bg: #f6f7f9; --panel: #fff; --text: #16181d; --muted: #6b7280; --line: #e5e7eb; --accent: #2563eb; }
+  :root { --bg: #f4f5f7; --panel: #fff; --text: #11151c; --muted: #7b8594; --line: #d0d5dc;
+          --accent: #3a57e8; --accent-text: #fff; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #0f1115; --panel: #171a21; --text: #e6e8ec; --muted: #9aa3b2; --line: #262b35; --accent: #3b82f6; }
+    :root { --bg: #0b0d11; --panel: #14171d; --text: #e8ebf0; --muted: #6f7888; --line: #313744;
+            --accent: #7c90ff; --accent-text: #0a0f26; }
   }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
-  main { max-width: 520px; margin: 32px auto; padding: 0 16px; }
-  h1 { font-size: 18px; }
-  label { display: block; margin: 14px 0 4px; font-weight: 600; }
-  input, select { width: 100%; box-sizing: border-box; font: inherit; padding: 7px 10px; border-radius: 8px;
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 480px; margin: 40px auto; padding: 24px; background: var(--panel);
+         border: 1px solid var(--line); border-radius: 14px; }
+  h1 { display: flex; align-items: center; gap: 10px; margin: 0 0 4px; font-size: 17px; letter-spacing: -.01em; }
+  h1::before { content: ""; width: 26px; height: 26px; border-radius: 8px; background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11m-5-5 5 5 5-5M5 20h14'/%3E%3C/svg%3E") center / 16px no-repeat; }
+  label { display: block; margin: 18px 0 6px; font-weight: 600; font-size: 13px; }
+  input, select { width: 100%; box-sizing: border-box; height: 38px; font: inherit; padding: 0 12px; border-radius: 8px;
                   border: 1px solid var(--line); background: var(--panel); color: var(--text); }
-  .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
-  button { margin-top: 18px; font: inherit; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 0;
-           background: var(--accent); color: #fff; cursor: pointer; }
-  #status { margin-left: 10px; color: var(--muted); }
+  input:focus, select:focus { outline: none; border-color: var(--accent);
+                  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  button { margin-top: 24px; height: 38px; font: inherit; font-weight: 600; padding: 0 18px; border-radius: 8px; border: 0;
+           background: var(--accent); color: var(--accent-text); cursor: pointer; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #status { margin-left: 12px; color: var(--muted); font-size: 13px; }
 </style>
 </head>
 <body>
