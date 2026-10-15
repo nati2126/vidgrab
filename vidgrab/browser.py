@@ -28,6 +28,7 @@ from typing import Any
 from playwright.async_api import BrowserContext, Page, Playwright, Response, async_playwright
 
 from . import engine, follow
+from .adfilter import AdFilter, install
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, NoMediaFoundError, VidgrabError
 from .media import (
@@ -551,6 +552,7 @@ class BrowserManager:
         self._job_pages = 0
         self._temp_profile: Path | None = None
         self._closed = False
+        self.ads = install(AdFilter(settings.adblock_list, enabled=settings.adblock))
         self._last_used = time.monotonic()
         self._reaper: asyncio.Task | None = None
         self.login_open = False
@@ -601,6 +603,8 @@ class BrowserManager:
             if self._closed:
                 raise VidgrabError("The browser has been shut down.")
             started = time.monotonic()
+            # EasyList loads (first time: downloads) while the browser starts.
+            ads_ready = asyncio.ensure_future(asyncio.to_thread(self.ads.ensure))
             self._pw = self._pw or await async_playwright().start()
             # Headless Chrome advertises itself as "HeadlessChrome" in its UA,
             # which many sites block, so it runs with the plain Chrome UA. That
@@ -621,7 +625,8 @@ class BrowserManager:
                     ua_file.write_text(want, encoding="utf-8")
                 except OSError:
                     pass
-            await ctx.route(AD_HOST_RE, lambda route: route.abort())
+            await ctx.route("**/*", self._route)
+            await asyncio.wait({ads_ready}, timeout=3)  # don't hold a job up for it, though
             ctx.on("close", lambda _: self._forget(ctx))
             self._ctx = ctx
             if self._reaper is None or self._reaper.done():
@@ -642,6 +647,23 @@ class BrowserManager:
             return await _eval_quiet(page, "navigator.userAgent")
         finally:
             await page.close()
+
+    async def _route(self, route: Any, request: Any) -> None:
+        """Every request the browser makes: refuse ads, let the rest through."""
+        try:
+            frame = request.frame
+            main_document = request.is_navigation_request() and frame.parent_frame is None
+            source = frame.url if frame.url.startswith(("http://", "https://")) else frame.page.url
+        except Exception:  # e.g. a request with no frame
+            main_document, source = False, None
+        try:
+            if self.ads.blocks(request.url, source, request.resource_type, main_document=main_document):
+                log.debug("Blocked ad request %s", request.url[:160])
+                await route.abort("blockedbyclient")
+            else:
+                await route.fallback()
+        except Exception:
+            pass  # the page went away meanwhile
 
     async def warm_up(self) -> None:
         """Start the browser now, so a job that ends up needing it doesn't wait for the launch."""
@@ -1085,7 +1107,7 @@ class BrowserManager:
             except Exception:
                 continue
         urls = [u for u, _ in sorted(found.items(), key=lambda kv: -kv[1])
-                if u.startswith(("http://", "https://")) and u != page.url and not AD_HOST_RE.match(u)]
+                if u.startswith(("http://", "https://")) and u != page.url and not self.ads.blocks(u, page.url, "document")]
         if not urls:
             return []
         supported = await asyncio.to_thread(lambda: [u for u in urls if engine.has_site_extractor(u)])

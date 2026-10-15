@@ -255,3 +255,12 @@ async def test_click_to_load_placeholders_count_as_embeds(settings, media_server
         "https://www.youtube.com/embed/goiWrNiaT0I",
         "https://player.vimeo.com/video/76979871",
     ]
+
+
+async def test_ads_are_blocked_and_never_downloaded(settings, media_server):
+    from conftest import _Handler
+
+    result = await run(settings, f"{media_server}/ads.html")
+    assert not any(path.startswith("/adserver/") for path in _Handler.hits)  # never even requested
+    assert result.method == "browser-file"
+    assert {s["codec_type"] for s in probe(result.files[0])["streams"]} == {"video", "audio"}  # the real clip

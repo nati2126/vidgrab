@@ -125,6 +125,7 @@ Environment variables (all optional):
 | `VIDGRAB_SUB_LANGS` | `en.*,-live_chat` | yt-dlp subtitle languages; `none` to skip subtitles |
 | `VIDGRAB_MAX_PLAYLIST` | `500` | Most videos one pasted playlist/channel turns into |
 | `VIDGRAB_CHECK_UPDATES` | `true` | Daily check for new yt-dlp versions (notify only) |
+| `VIDGRAB_ADBLOCK` | `true` | Block ads in vidgrab's browser with EasyList (refreshed weekly) |
 | `VIDGRAB_API_TOKEN` | – | Required if you bind to a non-loopback host |
 
 ## Security
@@ -155,6 +156,7 @@ vidgrab/
   capture.py    turns what the browser extension saw into download candidates
   follow.py     follow the bytes: match played data to responses, plan and fetch the pieces
   sites.py      per-site memory of what worked
+  adfilter.py   EasyList ad blocking (adblock-rust) for the browser and extension captures
 extension/      the "Send to vidgrab" Chrome/Edge extension (Manifest V3)
   static/       web UI
 ```
@@ -209,6 +211,15 @@ if that's what worked). yt-dlp is tried again weekly. Memory only reorders. If a
 remembered method fails, the remaining steps still run and the site is
 forgotten. **Sites** in the web UI shows what's remembered, and forgets a site
 (`GET`/`DELETE /api/sites`).
+
+**Ad blocking.** Every request vidgrab's browser makes is checked against
+EasyList, the list uBlock Origin and Adblock Plus use, through Brave's
+adblock-rust engine (about 3 µs a check). Ad requests are refused, so pages
+load faster and an ad's video can't be mistaken for the real one. Media the
+browser extension reports from ad networks is dropped too. The list (about
+2 MB) is downloaded on first use and refreshed weekly from easylist.to.
+Without it, a short built-in list of ad hosts applies. Set
+`VIDGRAB_ADBLOCK=false` to turn it off.
 
 **Embedded players.** Many sites don't host their video; they embed a player
 from another site. When yt-dlp has no extractor for the page itself, the

@@ -13,6 +13,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import adfilter
 from .media import classify, inspect_manifest, rank, replay_headers
 from .models import MediaCandidate, MediaKind
 
@@ -33,9 +34,10 @@ def build(page_url: str, title: str | None, user_agent: str | None, media: list[
     """From the extension's payload. Anything that isn't a manifest or a whole
     media file (segments, ad networks, page assets) is dropped here."""
     candidates = []
+    ads = adfilter.current()
     for m in media:
         kind = classify(m["url"], m.get("content_type"))
-        if kind is None:
+        if kind is None or ads.blocks(m["url"], page_url, "media"):
             continue
         candidates.append(MediaCandidate(
             url=m["url"],

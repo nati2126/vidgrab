@@ -28,6 +28,8 @@ def settings(tmp_path: Path) -> Settings:
         check_updates=False,  # tests never call GitHub
     )
     s.ensure_dirs()
+    # A tiny local filter list: tests never download EasyList.
+    s.adblock_list.write_text("[Adblock Plus 2.0]\n! Title: vidgrab tests\n/adserver/*\n", encoding="utf-8")
     return s
 
 
@@ -38,6 +40,8 @@ def _ffmpeg(*args: str) -> None:
 class _Handler(http.server.SimpleHTTPRequestHandler):
     # path -> times a browser navigated to it (yt-dlp sends a Chrome UA, but no Sec-Fetch-*)
     browser_hits: dict[str, int] = {}
+    # path -> times anything requested it
+    hits: dict[str, int] = {}
     extensions_map = {
         **http.server.SimpleHTTPRequestHandler.extensions_map,
         ".m3u8": "application/vnd.apple.mpegurl",
@@ -51,6 +55,9 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
+        _Handler.hits[self.path] = _Handler.hits.get(self.path, 0) + 1
+        if self.path.startswith("/adserver/"):
+            self.path = "/media.webm"  # the "ad": a silent clip
         if self.headers.get("Sec-Fetch-Dest") == "document":
             _Handler.browser_hits[self.path] = _Handler.browser_hits.get(self.path, 0) + 1
         if self.path.startswith("/disguised/"):

@@ -1,0 +1,12 @@
+<!doctype html><title>Video With Ad</title>
+<script>
+  // Two players added by script: an "ad" (served from an ad path a filter
+  // list blocks) and the real video. Only the real one may be downloaded.
+  addEventListener('load', () => {
+    for (const src of ['/adserver/spot.webm', '/clip.mp4']) {
+      const v = document.createElement('video');
+      v.muted = true; v.autoplay = true; v.src = src;
+      document.body.append(v);
+    }
+  });
+</script>

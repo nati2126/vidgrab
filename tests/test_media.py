@@ -261,3 +261,29 @@ def test_localize_dash_anchors_relative_urls_to_the_page():
     assert "<BaseURL>https://site/v/</BaseURL>" in out  # the chain ends at http, never at the local file
     bad = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>file:///C:/</BaseURL></MPD>'
     assert localize_manifest(MediaKind.DASH, bad, "https://site/v/", {}) is None
+
+
+def test_ad_filter(tmp_path):
+    from vidgrab.adfilter import AdFilter
+
+    lst = tmp_path / "easylist.txt"
+    lst.write_text("[Adblock Plus 2.0]\n! Title: t\n||adnet.example^\n/preroll/*$media\n", encoding="utf-8")
+    f = AdFilter(lst)
+    f.ensure()  # fresh file: loaded, not downloaded
+    assert f.active
+    page = "https://site.example/watch/1"
+    assert f.blocks("https://adnet.example/v.m3u8", page, "xhr")
+    assert f.blocks("https://cdn.site.example/preroll/a.mp4", page, "media")
+    assert not f.blocks("https://cdn.site.example/video/a.mp4", page, "media")
+    assert not f.blocks("https://adnet.example/", page, "document", main_document=True)  # the page itself
+    assert f.blocks("https://googleads.g.doubleclick.net/x", page, "script")  # built-in hosts still apply
+
+
+def test_ad_filter_without_a_list_uses_builtin_hosts(tmp_path):
+    from vidgrab.adfilter import AdFilter
+
+    f = AdFilter(tmp_path / "missing.txt", list_url="http://127.0.0.1:9/nothing")
+    f.ensure()  # download fails quietly
+    assert not f.active
+    assert f.blocks("https://googleads.g.doubleclick.net/x", "https://site.example/", "script")
+    assert not f.blocks("https://cdn.site.example/v.mp4", "https://site.example/", "media")

@@ -76,6 +76,8 @@ class Settings:
     max_playlist_items: int = 500
     # Look for yt-dlp updates once a day (notify only; nothing installs on its own).
     check_updates: bool = True
+    # Block ads in vidgrab's browser with EasyList (refreshed weekly from easylist.to).
+    adblock: bool = True
     # Optional shared secret for the HTTP API (needed only if host isn't loopback).
     api_token: str | None = None
 
@@ -105,6 +107,10 @@ class Settings:
         except OSError:
             pass
         return self.tmp_dir
+
+    @property
+    def adblock_list(self) -> Path:
+        return self.data_dir / "easylist.txt"
 
     @property
     def log_dir(self) -> Path:
@@ -143,5 +149,6 @@ class Settings:
             sub_langs=_env("SUB_LANGS", "en.*,-live_chat") if _env("SUB_LANGS") != "none" else "",
             max_playlist_items=max(1, int(_env("MAX_PLAYLIST", "500"))),
             check_updates=_env_bool("CHECK_UPDATES", True),
+            adblock=_env_bool("ADBLOCK", True),
             api_token=_env("API_TOKEN"),
         )
