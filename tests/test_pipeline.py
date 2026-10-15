@@ -222,3 +222,36 @@ async def test_players_are_asked_for_their_best_rendition(settings, media_server
         assert await page.evaluate("[hls.currentLevel, hls.autoLevelCapping]") == [1, -1]  # the 720p level, uncapped
     finally:
         await browser.close()
+
+
+async def test_embedded_player_goes_to_ytdlp_with_the_page_as_referer(settings, media_server, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    from vidgrab import engine
+
+    # Stand in for an embed host yt-dlp has an extractor for.
+    real = engine.has_site_extractor
+    monkeypatch.setattr(engine, "has_site_extractor", lambda u: "/embedonly/" in u or real(u))
+    with pytest.raises(urllib.error.HTTPError):  # the embed refuses to play anywhere else
+        urllib.request.urlopen(f"{media_server}/embedonly/player.html")
+
+    result = await run(settings, f"{media_server}/embed.html")
+    assert result.method == "embed (127.0.0.1)"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(3, abs=0.5)
+
+
+async def test_click_to_load_placeholders_count_as_embeds(settings, media_server):
+    browser = BrowserManager(settings)
+    try:
+        page = await browser._new_page(browser_mod._PageEvents(), capture=False)
+        await page.route("**/*ytimg.com/**", lambda r: r.fulfill(status=204))  # no network in tests
+        await page.goto(f"{media_server}/facades.html")
+        embeds = await browser._supported_embeds(page)
+    finally:
+        await browser.close()
+    assert embeds == [  # biggest first; the ad iframe isn't a player
+        "https://www.youtube.com/embed/aqz-KE-bpKQ",
+        "https://www.youtube.com/embed/goiWrNiaT0I",
+        "https://player.vimeo.com/video/76979871",
+    ]

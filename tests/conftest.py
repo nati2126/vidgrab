@@ -59,6 +59,8 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             return self._ranged()
         if self.path.startswith("/opaque/manifest"):
             return self._opaque_manifest()
+        if self.path.startswith("/embedonly/"):
+            return self._embed_only()
         # /private.html stands in for a members-only page: it needs the session cookie.
         if self.path.startswith("/private") and "session=ok" not in (self.headers.get("Cookie") or ""):
             self.send_error(403, "Log in required")
@@ -90,6 +92,18 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         body = FAKE_JPEG_HEADER + f.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _embed_only(self) -> None:
+        # An embed host that only plays on the page it's embedded in.
+        if "/embed.html" not in (self.headers.get("Referer") or ""):
+            self.send_error(403, "Embedding only")
+            return
+        body = b'<!doctype html><title>Embedded Clip</title><video controls src="/clip.mp4"></video>'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

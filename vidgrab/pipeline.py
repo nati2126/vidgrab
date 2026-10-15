@@ -26,7 +26,7 @@ from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, NoMedia
 from .media import classify, needs_login, safe_filename, to_netscape_cookies
 from .models import Job, JobStatus
 from .remux import FFmpegError, media_duration, mux_capture
-from .sites import SiteMemory, SiteRecord, Trace
+from .sites import SiteMemory, SiteRecord, Trace, site_key
 
 log = logging.getLogger("vidgrab.pipeline")
 
@@ -319,7 +319,7 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
     sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel, record_to=work_dir / "capture")
     if sniff.drm:
         raise DRMProtectedError(sniff.drm)
-    if sniff.blocked and not sniff.candidates and not sniff.mse:
+    if sniff.blocked and not sniff.candidates and not sniff.mse and not sniff.embeds:
         # A bot check or login wall, not the real page: say so rather than "no video".
         raise LoginRequiredError(site, f'page shows "{sniff.blocked}"')
     title = sniff.title
@@ -327,11 +327,26 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
         ctx.report(title=title)
 
     live_skipped = 0
-    if sniff.candidates:
-        work_dir.mkdir(parents=True, exist_ok=True)
-        cookiefile = work_dir / "cookies.txt"
-        cookiefile.write_text(to_netscape_cookies(sniff.cookies), encoding="utf-8")
-        try:
+    session = sniff.session  # closed below unless capture takes it over
+    try:
+        if sniff.embeds or sniff.candidates:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            cookiefile = work_dir / "cookies.txt"
+            cookiefile.write_text(to_netscape_cookies(sniff.cookies), encoding="utf-8")
+        # 2a. A player embedded from another site that yt-dlp knows: its
+        # extractor gives the proper streams, qualities and metadata. Many embed
+        # hosts only play on the page they're embedded in, so send it as Referer.
+        for embed in sniff.embeds:
+            _check(ctx.cancel)
+            host = urlsplit(embed).hostname or embed
+            ctx.report(message=f"Found a player embedded from {host}; downloading it with yt-dlp")
+            try:
+                res = await ytdlp(embed, headers={"Referer": job.url}, cookiefile=cookiefile)
+                return PipelineResult.from_download(res, f"embed ({site_key(embed)})", title)
+            except (engine.YtdlpUnsupported, engine.YtdlpFailed) as e:
+                log.info("Embedded player %s failed: %s", embed[:200], e)
+                errors.append(f"embedded {host}: {e}")
+        if sniff.candidates:
             for cand in sniff.candidates[:MAX_CANDIDATES]:
                 _check(ctx.cancel)
                 headers = dict(cand.headers)
@@ -348,12 +363,15 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
                 except (engine.YtdlpUnsupported, engine.YtdlpFailed) as e:
                     log.info("Candidate failed %s: %s", cand.url[:200], e)
                     errors.append(f"{cand.kind.value} {cand.url[:80]}: {e}")
-        finally:
-            cookiefile.unlink(missing_ok=True)  # session cookies; don't leave them lying around
 
-    # 3. MediaSource capture (following the bytes where it can)
-    if sniff.mse:
-        return await _capture(ctx, title, session=sniff.session)
+        # 3. MediaSource capture (following the bytes where it can)
+        if sniff.mse:
+            session, handed = None, session
+            return await _capture(ctx, title, session=handed)
+    finally:
+        (work_dir / "cookies.txt").unlink(missing_ok=True)  # session cookies; don't leave them lying around
+        if session:
+            await session.close()
 
     if skip_ytdlp:
         # Memory was wrong this time: yt-dlp is all that's left to try.

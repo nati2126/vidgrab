@@ -1,0 +1,12 @@
+<!doctype html><title>Article With Embedded Video</title>
+<p>Some article text. The video below is embedded from another site, inserted by script after the page loads.</p>
+<div id="slot"></div>
+<script>
+  setTimeout(() => {
+    const f = document.createElement('iframe');
+    f.width = 640;
+    f.height = 360;
+    f.src = '/embedonly/player.html';
+    document.getElementById('slot').append(f);
+  }, 500);
+</script>

@@ -48,7 +48,7 @@ def route_of(method: str) -> str | None:
         return "ytdlp"
     if method == "yt-dlp (signed in)":
         return "ytdlp-signed-in"
-    if method.startswith("browser-"):
+    if method.startswith(("browser-", "embed")):
         return "browser"
     if method == "follow-the-bytes":
         return "bytes"

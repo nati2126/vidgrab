@@ -27,7 +27,7 @@ from typing import Any
 
 from playwright.async_api import BrowserContext, Page, Playwright, Response, async_playwright
 
-from . import follow
+from . import engine, follow
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, NoMediaFoundError, VidgrabError
 from .media import (
@@ -281,6 +281,35 @@ _PLAYERS_JS = """
 }
 """
 
+# Embedded players in a frame, with their on-screen size: iframes (including
+# lazy ones that keep their address in data-src), <embed> and <object>, and
+# click-to-load placeholders ("facades") that only create the iframe on a click:
+# <lite-youtube videoid>, <lite-vimeo videoid>, data-youtube-id, and YouTube
+# thumbnails (i.ytimg.com/vi/<id>/...) standing in for a player.
+_EMBEDS_JS = r"""
+() => {
+  const out = [];
+  const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+  const add = (src, el) => { try { if (src) out.push({ src: new URL(src, location.href).href, area: area(el) }); } catch (e) {} };
+  for (const el of document.querySelectorAll('iframe, embed, object')) {
+    add(el.src || el.data || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || '', el);
+  }
+  const yt = (id) => id && /^[\w-]{11}$/.test(id) ? 'https://www.youtube.com/embed/' + id : '';
+  for (const el of document.querySelectorAll('lite-youtube[videoid], [data-youtube-id], [data-yt-id]')) {
+    add(yt(el.getAttribute('videoid') || el.getAttribute('data-youtube-id') || el.getAttribute('data-yt-id')), el);
+  }
+  for (const el of document.querySelectorAll('lite-vimeo[videoid]')) {
+    const id = el.getAttribute('videoid');
+    if (/^\d+$/.test(id)) add('https://player.vimeo.com/video/' + id, el);
+  }
+  for (const el of document.querySelectorAll('img[src*="ytimg.com/vi/"], [style*="ytimg.com/vi/"]')) {
+    const m = (el.getAttribute('src') || el.getAttribute('style') || '').match(/ytimg\.com\/vi(?:_webp)?\/([\w-]{11})\//);
+    if (m) add(yt(m[1]), el);
+  }
+  return out;
+}
+"""
+
 _TITLE_JS = """
 () => {
   const m = document.querySelector('meta[property="og:title"], meta[name="twitter:title"]');
@@ -307,6 +336,8 @@ SETTLE_SECONDS = 4.0  # longest to keep listening after the first hit; the main 
 QUIET_SECONDS = 2.0  # ...but stop once no new stream URL has shown up for this long
 MASTER_SETTLE_SECONDS = 1.5  # already have a master playlist: little better can still show up
 IDLE_CLOSE_SECONDS = 600.0  # free Chrome's memory when no job has used it for this long
+EMBED_CHECK_AFTER = 4.0  # nothing playing yet, but a supported embedded player: stop and use it
+MAX_EMBEDS = 3
 MSE_GIVE_UP_SECONDS = 6.0  # MSE seen but no manifest: go to capture (same page, keeps what it recorded)
 BLOCK_CHECK_AFTER = 6.0  # give challenge pages a moment to auto-resolve before calling it blocked
 CAPTURE_STALL_SECONDS = 60.0
@@ -357,6 +388,9 @@ class SniffResult:
     # The page, still open and recording, when all it has is a MediaSource
     # player: capture continues on it. The receiver must close it.
     session: PageSession | None = None
+    # Players embedded from other sites that yt-dlp has an extractor for,
+    # biggest on screen first.
+    embeds: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -828,6 +862,7 @@ class BrowserManager:
             last_new = 0.0
             seen_urls: set[str] = set()
             last_block_check = 0.0
+            last_embed_check = 0.0
             attempt = 0
             while loop.time() < deadline:
                 if cancel.is_set():
@@ -846,6 +881,11 @@ class BrowserManager:
                         break
                 elif events.mse_at and time.monotonic() - events.mse_at > MSE_GIVE_UP_SECONDS:
                     break
+                elif now - start >= EMBED_CHECK_AFTER and now - last_embed_check >= 2:
+                    last_embed_check = now
+                    if await self._supported_embeds(page):
+                        log.info("Nothing playing yet, but there's a supported embedded player; using it")
+                        break
                 elif not events.mse and now - start >= BLOCK_CHECK_AFTER and now - last_block_check >= 2:
                     # A bot check / login wall won't turn into a video by waiting.
                     last_block_check = now
@@ -868,6 +908,9 @@ class BrowserManager:
             if not found:
                 blocked = detect_block(await _eval_quiet(page, "document.title"),
                                        await _eval_quiet(page, "document.body ? document.body.innerText : ''"))
+            embeds = await self._supported_embeds(page)
+            if not found and embeds:
+                blocked = None  # the embedded player is what matters, not the outer page's text
             drm = events.drm or next((f"protected manifest {c.url[:120]}" for c in found if c.drm), None)
             keep = session is not None and bool(events.mse) and not found and not drm and not blocked
         finally:
@@ -886,6 +929,7 @@ class BrowserManager:
             mse=bool(events.mse),
             blocked=blocked,
             session=session if keep else None,
+            embeds=embeds,
         )
 
     async def capture(
@@ -1026,6 +1070,26 @@ class BrowserManager:
         ))
         return [CapturedTrack(mime=plan.mime, index=i, parts=[out], bytes=out.stat().st_size)
                 for i, (plan, out) in enumerate(zip(plans, outs))]
+
+    async def _supported_embeds(self, page: Page) -> list[str]:
+        """Players embedded from other pages that yt-dlp has an extractor for
+        (the outer page may have none), biggest on screen first."""
+        found: dict[str, float] = {}
+        for frame in page.frames:
+            if frame is not page.main_frame and frame.url:
+                found.setdefault(frame.url, 0.0)
+            try:
+                for item in await frame.evaluate(_EMBEDS_JS) or []:
+                    if item.get("src"):
+                        found[item["src"]] = max(found.get(item["src"], 0.0), item.get("area") or 0.0)
+            except Exception:
+                continue
+        urls = [u for u, _ in sorted(found.items(), key=lambda kv: -kv[1])
+                if u.startswith(("http://", "https://")) and u != page.url and not AD_HOST_RE.match(u)]
+        if not urls:
+            return []
+        supported = await asyncio.to_thread(lambda: [u for u in urls if engine.has_site_extractor(u)])
+        return supported[:MAX_EMBEDS]
 
     async def _top_quality(self, page: Page) -> int:
         n = 0

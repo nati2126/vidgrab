@@ -210,6 +210,16 @@ remembered method fails, the remaining steps still run and the site is
 forgotten. **Sites** in the web UI shows what's remembered, and forgets a site
 (`GET`/`DELETE /api/sites`).
 
+**Embedded players.** Many sites don't host their video; they embed a player
+from another site. When yt-dlp has no extractor for the page itself, the
+browser lists the page's embedded players (iframes, including ones added by
+script, lazy ones and nested ones, plus click-to-load placeholders such as
+`<lite-youtube>` or a YouTube thumbnail standing in for the player). Any whose
+host yt-dlp has an extractor for is downloaded with that extractor, with the
+page as Referer, since many embed hosts only play on the page they're
+embedded in. If nothing is playing after a few seconds but such a player is
+there, vidgrab stops waiting and uses it.
+
 **Asking the page.** Not everything crosses the network in a recognisable
 form, so the page is also asked directly:
 
