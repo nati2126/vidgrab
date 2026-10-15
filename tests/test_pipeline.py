@@ -264,3 +264,20 @@ async def test_ads_are_blocked_and_never_downloaded(settings, media_server):
     assert not any(path.startswith("/adserver/") for path in _Handler.hits)  # never even requested
     assert result.method == "browser-file"
     assert {s["codec_type"] for s in probe(result.files[0])["streams"]} == {"video", "audio"}  # the real clip
+
+
+async def test_player_in_a_worker_is_captured(settings, media_server):
+    # The MediaSource lives in a dedicated worker: appends never happen on the page.
+    result = await run(settings, f"{media_server}/worker_mse.html")
+    assert result.method == "mse-capture"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(3, abs=0.5)
+
+
+async def test_player_in_a_worker_is_followed(settings, media_server):
+    # Its pieces are fetched by the worker too, which the page's network events don't show.
+    result = await run(settings, f"{media_server}/worker_mse.html?long=1")
+    assert result.method == "follow-the-bytes"
+    info = probe(result.files[0])
+    assert {s["codec_type"] for s in info["streams"]} == {"video", "audio"}
+    assert float(info["format"]["duration"]) == pytest.approx(60, abs=1.5)
+    assert max(s.get("height", 0) for s in info["streams"]) == 360  # upgraded from the 240p it played

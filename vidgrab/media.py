@@ -313,3 +313,26 @@ def detect_block(title: str | None, text: str | None) -> str | None:
     """Return the matching phrase if the page is a bot check or login wall."""
     m = _BLOCK_PAGE.search(f"{title or ''}\n{(text or '')[:4000]}")
     return m.group(0) if m else None
+
+
+def save_memory_manifests(manifests: dict[str, str], base_url: str, out_dir: Path,
+                          headers: dict[str, str]) -> list[MediaCandidate]:
+    """Playlists a page built in memory (in-memory URL -> text), saved under
+    `out_dir` with their references made absolute (see localize_manifest), as
+    candidates. Ones that point anywhere but http(s) are skipped."""
+    items = [(u, t, k) for u, t in manifests.items() if (k := manifest_kind(t))]
+    if not items:
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = {u: out_dir / f"playlist{i}.{'m3u8' if k is MediaKind.HLS else 'mpd'}" for i, (u, _, k) in enumerate(items)}
+    local = {u: path.as_uri() for u, path in paths.items()}
+    out = []
+    for mem_url, text, kind in items:
+        fixed = localize_manifest(kind, text, base_url, local)
+        if fixed is None:
+            continue
+        paths[mem_url].write_text(fixed, encoding="utf-8")
+        info = inspect_manifest(kind, fixed, base_url)
+        out.append(MediaCandidate(url=local[mem_url], kind=kind, headers=dict(headers), is_master=info.is_master,
+                                  drm=info.drm, live=info.live, from_player=True))
+    return out

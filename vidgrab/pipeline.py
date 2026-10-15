@@ -19,11 +19,11 @@ from urllib.parse import urlsplit
 
 from . import capture as capture_mod
 from . import engine, follow
-from .browser import BrowserManager
+from .browser import BrowserManager, CapturedTrack
 from .capture import Capture
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, NoMediaFoundError, VidgrabError
-from .media import classify, needs_login, safe_filename, to_netscape_cookies
+from .media import classify, needs_login, safe_filename, save_memory_manifests, to_netscape_cookies
 from .models import Job, JobStatus
 from .remux import FFmpegError, media_duration, mux_capture
 from .sites import SiteMemory, SiteRecord, Trace, site_key
@@ -72,6 +72,8 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
     ua = {"User-Agent": cap.user_agent} if cap.user_agent else {}
     if cap.title:
         ctx.report(title=cap.title)
+    if cap.drm:
+        raise DRMProtectedError("the player in your tab uses DRM (Encrypted Media Extensions)")
     try:
         # a) yt-dlp on the page, as you: proper extractor, quality choice, metadata.
         ctx.report(status=JobStatus.RESOLVING, message="Trying yt-dlp with your browser session", progress=None)
@@ -83,8 +85,11 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
             errors.append(f"yt-dlp with your session: {e}")
         _check(ctx.cancel)
 
-        # b) the streams the tab actually played.
+        # b) the streams the tab actually played, and what its player said it
+        # plays (including playlists it built in memory).
         ctx.report(message="Checking the streams your browser played")
+        cap.candidates = save_memory_manifests(cap.manifests, job.url, work_dir / "manifests",
+                                               {"Referer": job.url, **ua}) + cap.candidates
         cands = await asyncio.to_thread(capture_mod.inspect, cap, cookiefile)
         if drm := next((c for c in cands if c.drm), None):
             raise DRMProtectedError(f"protected manifest {drm.url[:120]}")
@@ -101,9 +106,47 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
             except (engine.YtdlpUnsupported, engine.YtdlpFailed) as e:
                 log.info("Captured candidate failed %s: %s", cand.url[:200], e)
                 errors.append(f"captured {cand.kind.value}: {e}")
+
+        # c) follow the bytes your tab's player played: fetch its pieces directly, as you.
+        if cap.played and cap.duration:
+            plans = follow.plans_from_evidence(cap.played, duration=cap.duration, buffered=cap.buffered)
+            if plans:
+                try:
+                    return await _extension_follow(ctx, plans, cookiefile, ua)
+                except (follow.PlanFailed, FFmpegError) as e:
+                    _check(ctx.cancel)
+                    log.info("Following your player's bytes failed on %s: %s", job.url, e)
+                    errors.append(f"following your player's bytes: {e}")
         return None
     finally:
         cookiefile.unlink(missing_ok=True)
+
+
+async def _extension_follow(ctx: JobContext, plans: list[follow.TrackPlan], cookiefile: Path,
+                            ua: dict[str, str]) -> PipelineResult:
+    job, s, cap = ctx.job, ctx.settings, ctx.capture
+    ffmpeg = s.ffmpeg
+    if not ffmpeg:
+        raise VidgrabError("ffmpeg is required to put the stream together but wasn't found on PATH")
+    work_dir = s.tmp_dir / job.id / "follow"
+    ctx.report(status=JobStatus.DOWNLOADING, progress=0.0,
+               message="Downloading the pieces your browser's player played, directly")
+    get = capture_mod.http_getter(cookiefile, {"Referer": job.url, **ua})
+    q = job.options.quality
+    done = await follow.fetch_tracks(plans, work_dir, get, report=ctx.report, cancel=ctx.cancel,
+                                     connections=s.connections, max_height=int(q) if q.isdigit() else None)
+    _check(ctx.cancel)
+    tracks = [CapturedTrack(mime=p.mime, index=i, parts=[out], bytes=out.stat().st_size)
+              for i, (p, out) in enumerate(done)]
+    ctx.report(status=JobStatus.PROCESSING, message="Muxing downloaded stream", speed=None, eta=None)
+    title = cap.title
+    stem = s.download_dir / f"{safe_filename(title, escape=False)} [{job.id[:8]}]"
+    out = await mux_capture(ffmpeg, tracks, work_dir, stem, ctx.cancel)
+    got = await media_duration(ffmpeg, out)
+    if got is None or got < 0.9 * cap.duration:
+        out.unlink(missing_ok=True)
+        raise follow.PlanFailed(f"got {got or 0:.0f}s of a {cap.duration:.0f}s video")
+    return PipelineResult([out], "extension (follow-the-bytes)", title)
 
 
 def _likely_needs_browser(url: str) -> bool:

@@ -1,0 +1,12 @@
+<!doctype html><title>Worker Player</title>
+<video muted></video>
+<script>
+  // The MediaSource lives in a dedicated worker (Chrome 108+): the page only
+  // gets a handle for the <video>, and every appendBuffer happens in the worker.
+  // ?long=1: 60 s of numbered pieces fetched as playback needs them (the
+  // worker learns the playback position from the page); default: one short clip.
+  const v = document.querySelector('video');
+  const w = new Worker('/worker_mse.js' + location.search);
+  w.onmessage = (e) => { if (e.data.handle) { v.srcObject = e.data.handle; v.play().catch(() => {}); } };
+  setInterval(() => w.postMessage({ t: v.currentTime }), 200);
+</script>

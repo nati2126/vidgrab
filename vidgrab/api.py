@@ -116,6 +116,21 @@ class CaptureRequest(BaseModel):
     quality: str = "best"
     media: list[CapturedMedia] = Field(default_factory=list, max_length=200)
     cookies: list[CapturedCookie] = Field(default_factory=list, max_length=3000)
+    # From the extension's page hooks: what the page's players said they play,
+    # playlists the page built in memory, and follow-the-bytes evidence.
+    sources: list[dict[str, str]] = Field(default_factory=list, max_length=50)
+    manifests: dict[str, str] = Field(default_factory=dict, max_length=20)
+    played: list[dict] = Field(default_factory=list, max_length=3000)
+    duration: float | None = None
+    buffered: float | None = None
+    drm: bool = False
+
+    @field_validator("manifests")
+    @classmethod
+    def _check_manifests(cls, m: dict[str, str]) -> dict[str, str]:
+        if any(len(t) > 8_000_000 for t in m.values()):
+            raise ValueError("playlist too large")
+        return m
 
     @field_validator("page_url")
     @classmethod
@@ -295,9 +310,15 @@ def create_app(
             body.user_agent,
             [x.model_dump() for x in body.media if x.url.startswith(("http://", "https://"))],
             [c.model_dump() for c in body.cookies],
+            sources=body.sources,
+            manifests=body.manifests,
+            played=body.played,
+            duration=body.duration,
+            buffered=body.buffered,
+            drm=body.drm,
         )
-        log.info("Extension sent %s with %d media request(s), %d cookie(s)",
-                 body.page_url, len(cap.candidates), len(cap.cookies))
+        log.info("Extension sent %s with %d candidate(s), %d in-memory playlist(s), %d played chunk(s), %d cookie(s)",
+                 body.page_url, len(cap.candidates), len(cap.manifests), len(cap.played), len(cap.cookies))
         return m.submit(body.page_url, JobOptions(quality=body.quality), capture=cap).to_dict()
 
     @app.post("/api/probe", dependencies=auth)

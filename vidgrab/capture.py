@@ -7,8 +7,10 @@ job database) and only for as long as the job does.
 
 from __future__ import annotations
 
+import asyncio
 import http.cookiejar
 import logging
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,13 +30,29 @@ class Capture:
     candidates: list[MediaCandidate] = field(default_factory=list)
     # Playwright-style dicts, so media.to_netscape_cookies can write them.
     cookies: list[dict] = field(default_factory=list)
+    # From the extension's page hooks (extension/page_hooks.js):
+    manifests: dict[str, str] = field(default_factory=dict)  # playlists built in memory
+    played: list[dict] = field(default_factory=list)  # follow-the-bytes evidence, per appended chunk
+    duration: float | None = None
+    buffered: float | None = None
+    drm: bool = False
 
 
-def build(page_url: str, title: str | None, user_agent: str | None, media: list[dict], cookies: list[dict]) -> Capture:
+def build(page_url: str, title: str | None, user_agent: str | None, media: list[dict], cookies: list[dict],
+          *, sources: list[dict] | None = None, manifests: dict[str, str] | None = None,
+          played: list[dict] | None = None, duration: float | None = None, buffered: float | None = None,
+          drm: bool = False) -> Capture:
     """From the extension's payload. Anything that isn't a manifest or a whole
-    media file (segments, ad networks, page assets) is dropped here."""
+    media file (segments, ad networks, page assets) is dropped here. Sources the
+    page's players reported come first."""
     candidates = []
     ads = adfilter.current()
+    for s in sources or []:
+        url, player = s.get("url") or "", s.get("player") or ""
+        if not url.startswith(("http://", "https://")) or ads.blocks(url, page_url, "media"):
+            continue
+        kind = classify(url, None) or {"hls.js": MediaKind.HLS, "dash.js": MediaKind.DASH}.get(player, MediaKind.HLS)
+        candidates.append(MediaCandidate(url=url, kind=kind, headers={"Referer": page_url}, from_player=True))
     for m in media:
         kind = classify(m["url"], m.get("content_type"))
         if kind is None or ads.blocks(m["url"], page_url, "media"):
@@ -57,7 +75,8 @@ def build(page_url: str, title: str | None, user_agent: str | None, media: list[
         }
         for c in cookies
     ]
-    return Capture(page_url, title, user_agent, candidates, pw_cookies)
+    return Capture(page_url, title, user_agent, candidates, pw_cookies, dict(manifests or {}), list(played or []),
+                   duration, buffered, drm)
 
 
 def inspect(capture: Capture, cookiefile: Path, timeout: float = 15) -> list[MediaCandidate]:
@@ -86,3 +105,27 @@ def inspect(capture: Capture, cookiefile: Path, timeout: float = 15) -> list[Med
         cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
         segments.update(info.segments)
     return rank(capture.candidates, segments)
+
+
+def http_getter(cookiefile: Path, base_headers: dict[str, str], timeout: float = 60):
+    """An async `get(url, headers) -> (status, body)` that fetches as the user's
+    browser would: their cookies and headers (for follow.download_plan)."""
+    jar = http.cookiejar.MozillaCookieJar(str(cookiefile))
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except (OSError, http.cookiejar.LoadError):
+        pass
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    def fetch(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+        req = urllib.request.Request(url, headers={**base_headers, **headers})
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+
+    async def get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+        return await asyncio.to_thread(fetch, url, headers)
+
+    return get

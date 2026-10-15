@@ -1,11 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Send to vidgrab",
-  "version": "0.1.0",
-  "description": "Send the video on this page to your own vidgrab, using this browser's session.",
+  "version": "0.2.0",
+  "description": "Send the video on this page to your own vidgrab, using this browser's session and what its player is playing.",
   "permissions": ["contextMenus", "webRequest", "cookies", "storage", "notifications"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["page_hooks.js"], "run_at": "document_start", "all_frames": true, "world": "MAIN" },
+    { "matches": ["<all_urls>"], "js": ["relay.js"], "run_at": "document_start", "all_frames": true }
+  ],
   "action": {
     "default_title": "Send to vidgrab",
     "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png" }

@@ -36,10 +36,10 @@ from .media import (
     classify,
     detect_block,
     inspect_manifest,
-    localize_manifest,
     manifest_kind,
     rank,
     replay_headers,
+    save_memory_manifests,
 )
 from .models import JobStatus, MediaCandidate, MediaKind
 
@@ -311,6 +311,87 @@ _EMBEDS_JS = r"""
 }
 """
 
+# Injected into every dedicated worker a page starts. Since Chrome 108 a player
+# can run its MediaSource in a worker (the page only gets a handle for the
+# <video>), where the page's hooks can't see it. Workers can't call back into
+# vidgrab, so findings queue up in the worker and vidgrab drains them. With
+# capture on, the appended bytes and (to follow the bytes) the worker's own
+# fetch/XHR responses are queued too: the page's network events don't show a
+# worker's requests.
+_WORKER_JS = r"""
+() => {
+  if (self.__vgInstalled) return;
+  self.__vgInstalled = true;
+  const CAPTURE = __VG_CAPTURE__;
+  const queue = [];
+  self.__vgDrain = () => queue.splice(0);
+  const toB64 = (u8) => {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+  const bytes = (d) => d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+
+  const MS = self.MediaSource;
+  if (MS) {
+    const ID = 'w' + Math.random().toString(36).slice(2, 8);
+    let next = 0;
+    const register = (sb, mime) => {
+      sb.__vgId = ID + ':' + (next++);
+      sb.__vgMime = mime;
+      queue.push({ type: 'mse', id: sb.__vgId, mime });
+    };
+    const origAdd = MS.prototype.addSourceBuffer;
+    MS.prototype.addSourceBuffer = function (mime) {
+      const sb = origAdd.apply(this, arguments);
+      try { register(sb, String(mime)); } catch (e) {}
+      return sb;
+    };
+    const origAppend = SourceBuffer.prototype.appendBuffer;
+    SourceBuffer.prototype.appendBuffer = function (data) {
+      try {
+        if (!this.__vgId) register(this, '');  // created before the hook went in
+        if (CAPTURE) queue.push({ type: 'chunk', id: this.__vgId, mime: this.__vgMime, b64: toB64(bytes(data)) });
+      } catch (e) {}
+      return origAppend.apply(this, arguments);
+    };
+  }
+
+  if (!CAPTURE) return;
+  const keep = (url, status, range, contentRange, buf) => {
+    try {
+      if (!buf || buf.byteLength > 64 * 1024 * 1024 || (status !== 200 && status !== 206)) return;
+      queue.push({ type: 'body', url, status, range: range || '', contentRange: contentRange || '', b64: toB64(new Uint8Array(buf)) });
+    } catch (e) {}
+  };
+  const origFetch = self.fetch;
+  if (origFetch) {
+    self.fetch = function (input, init) {
+      let range = '';
+      try { range = new Request(input, init).headers.get('range') || ''; } catch (e) {}
+      return origFetch.apply(this, arguments).then((r) => {
+        try { r.clone().arrayBuffer().then((buf) => keep(r.url, r.status, range, r.headers.get('content-range'), buf)).catch(() => {}); } catch (e) {}
+        return r;
+      });
+    };
+  }
+  const XHR = self.XMLHttpRequest;
+  if (XHR) {
+    const open = XHR.prototype.open, setHeader = XHR.prototype.setRequestHeader, send = XHR.prototype.send;
+    XHR.prototype.open = function (m, u) { this.__vgUrl = String(u); this.__vgRange = ''; return open.apply(this, arguments); };
+    XHR.prototype.setRequestHeader = function (k, v) { if (String(k).toLowerCase() === 'range') this.__vgRange = String(v); return setHeader.apply(this, arguments); };
+    XHR.prototype.send = function () {
+      this.addEventListener('load', () => {
+        if (this.response instanceof ArrayBuffer) {
+          keep(this.responseURL || this.__vgUrl, this.status, this.__vgRange, this.getResponseHeader('content-range'), this.response);
+        }
+      });
+      return send.apply(this, arguments);
+    };
+  }
+}
+"""
+
 _TITLE_JS = """
 () => {
   const m = document.querySelector('meta[property="og:title"], meta[name="twitter:title"]');
@@ -451,6 +532,8 @@ class _Recorder:
         if tr is None:
             tr = self.tracks[sb_id] = CapturedTrack(mime=mime, index=len(self.tracks))
         init = _is_init_segment(data)
+        if not tr.mime and init:  # SourceBuffer made before our hook: tell the type by its bytes
+            tr.mime = mime = "video/webm" if data[:4] == b"\x1a\x45\xdf\xa3" else "video/mp4"
         if init:
             if tr._init == data:
                 return  # same init re-appended (seek / discontinuity): skip
@@ -485,19 +568,26 @@ class _Recorder:
             data = await resp.body()
             req_headers = await resp.request.all_headers()
             rng = req_headers.get("range", "")
-            start = int(rng[6:].split("-", 1)[0]) if rng.startswith("bytes=") and rng[6:7].isdigit() else None
-            total = None
-            if resp.status == 206 and (cr := resp.headers.get("content-range")) and "/" in cr:
-                t = cr.rsplit("/", 1)[1]
-                total = int(t) if t.isdigit() else None
-            if resp.status == 200:
-                start, total = (0, len(data)) if start is None else (start, total)
-            self.bodies.append(follow.Body(resp.url, replay_headers(req_headers), data, start, total))
-            held = sum(len(b.data) for b in self.bodies)
-            while held > FOLLOW_MAX_HELD_BYTES and len(self.bodies) > 1:
-                held -= len(self.bodies.pop(0).data)
+            self.add_body(resp.url, replay_headers(req_headers), data, resp.status, rng,
+                          resp.headers.get("content-range"))
         except Exception as e:
             log.debug("follow: couldn't keep response body: %s", e)
+
+    def add_body(self, url: str, headers: dict[str, str], data: bytes, status: int, range_header: str | None,
+                 content_range: str | None) -> None:
+        """A response the page (or one of its workers) received, as evidence."""
+        rng = range_header or ""
+        start = int(rng[6:].split("-", 1)[0]) if rng.startswith("bytes=") and rng[6:7].isdigit() else None
+        total = None
+        if status == 206 and content_range and "/" in content_range:
+            t = content_range.rsplit("/", 1)[1]
+            total = int(t) if t.isdigit() else None
+        if status == 200:
+            start, total = (0, len(data)) if start is None else (start, total)
+        self.bodies.append(follow.Body(url, headers, data, start, total))
+        held = sum(len(b.data) for b in self.bodies)
+        while held > FOLLOW_MAX_HELD_BYTES and len(self.bodies) > 1:
+            held -= len(self.bodies.pop(0).data)
 
     def try_plan(self, state: dict | None) -> list[follow.TrackPlan] | None:
         for a in (a for lst in self.appends.values() for a in lst):
@@ -552,6 +642,7 @@ class BrowserManager:
         self._job_pages = 0
         self._temp_profile: Path | None = None
         self._closed = False
+        self._worker_tasks: set[asyncio.Task] = set()
         self.ads = install(AdFilter(settings.adblock_list, enabled=settings.adblock))
         self._last_used = time.monotonic()
         self._reaper: asyncio.Task | None = None
@@ -751,16 +842,51 @@ class BrowserManager:
             finally:
                 self.login_open = False
 
-    async def _new_page(self, events: _PageEvents, *, capture: bool) -> Page:
+    async def _new_page(self, events: _PageEvents, *, capture: bool, recorder: _Recorder | None = None) -> Page:
         ctx = await self.context()
         page = await ctx.new_page()
         self._job_pages += 1
         page.on("close", lambda _: self._page_closed())
+        page.on("worker", lambda w: self._watch_worker(w, events, recorder if capture else None))
         await page.expose_binding("__vgEvent", lambda _src, ev: events.handle(ev))
         await page.add_init_script(_INIT_JS.replace("__VG_CAPTURE__", "true" if capture else "false"))
         # Ad / click-through popups: close them immediately.
         page.on("popup", lambda p: asyncio.ensure_future(_safe_close(p)))
         return page
+
+    def _watch_worker(self, worker: Any, events: _PageEvents, recorder: _Recorder | None) -> None:
+        task = asyncio.ensure_future(self._drain_worker(worker, events, recorder))
+        self._worker_tasks.add(task)
+        task.add_done_callback(self._worker_tasks.discard)
+
+    async def _drain_worker(self, worker: Any, events: _PageEvents, recorder: _Recorder | None) -> None:
+        """Hook a dedicated worker (see _WORKER_JS) and pass on what it finds."""
+        try:
+            await worker.evaluate(_WORKER_JS.replace("__VG_CAPTURE__", "true" if recorder else "false"))
+        except Exception:
+            return
+        closed = asyncio.Event()
+        worker.on("close", lambda _: closed.set())
+        while True:
+            try:
+                items = await worker.evaluate("self.__vgDrain ? self.__vgDrain() : []")
+            except Exception:
+                return  # the worker (or its page) is gone
+            for ev in items or []:
+                kind = ev.get("type")
+                if kind == "mse":
+                    events.handle(ev)
+                elif kind == "chunk" and recorder is not None:
+                    recorder.on_chunk(None, ev["id"], ev.get("mime") or "", ev["b64"])
+                elif kind == "body" and recorder is not None and recorder.follow_bytes:
+                    recorder.add_body(ev["url"], {}, base64.b64decode(ev["b64"]), ev.get("status") or 0,
+                                      ev.get("range"), ev.get("contentRange"))
+            if closed.is_set():
+                return
+            try:
+                await asyncio.wait_for(closed.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                pass
 
     def _page_closed(self) -> None:
         self._job_pages = max(0, self._job_pages - 1)
@@ -813,7 +939,7 @@ class BrowserManager:
         (and, to follow the bytes, what it downloads)."""
         events = _PageEvents()
         rec = _Recorder(work_dir, events, follow_bytes=follow_bytes)
-        page = await self._new_page(events, capture=True)
+        page = await self._new_page(events, capture=True, recorder=rec)
         await page.expose_binding("__vgChunk", rec.on_chunk)
         if follow_bytes:
             page.on("response", rec.on_response)
@@ -1057,41 +1183,10 @@ class BrowserManager:
             finally:
                 await resp.dispose()
 
-        upgraded = []
-        for plan in plans:
-            better, height = await follow.upgrade(plan, get, max_height=max_height)
-            if height:
-                log.info("follow: switching to %dp (the player picked %dp)", height, plan.height or 0)
-                report(message=f"Found {height}p, better than the {plan.height}p the player picked")
-            upgraded.append(better)
-        plans = upgraded
-
-        done = [0.0] * len(plans)
-        written = [0] * len(plans)
-
-        def progress(i: int, plan: follow.TrackPlan):
-            def on_progress(pieces: int, nbytes: int) -> None:
-                src = plan.source
-                if isinstance(src, follow.RangedPlan):
-                    done[i] = nbytes / src.size
-                elif plan.expected_pieces:
-                    done[i] = min(0.99, pieces / plan.expected_pieces)
-                written[i] = nbytes
-                report(status=JobStatus.DOWNLOADING, progress=sum(done) / len(done), downloaded_bytes=sum(written),
-                       message=f"Downloading the stream's pieces directly ({sum(written) >> 20} MB)")
-            return on_progress
-
-        per_track = max(2, connections // len(plans))
-        outs = []
-        for i, plan in enumerate(plans):
-            ext = "webm" if plan.is_webm else "mp4"
-            outs.append(work_dir / f"track{i}.{ext}")
-        await asyncio.gather(*(
-            follow.download_plan(plan, out, get, connections=per_track, cancel=cancel, on_progress=progress(i, plan))
-            for i, (plan, out) in enumerate(zip(plans, outs))
-        ))
+        tracks = await follow.fetch_tracks(plans, work_dir, get, report=report, cancel=cancel,
+                                           connections=connections, max_height=max_height)
         return [CapturedTrack(mime=plan.mime, index=i, parts=[out], bytes=out.stat().st_size)
-                for i, (plan, out) in enumerate(zip(plans, outs))]
+                for i, (plan, out) in enumerate(tracks)]
 
     async def _supported_embeds(self, page: Page) -> list[str]:
         """Players embedded from other pages that yt-dlp has an extractor for
@@ -1163,25 +1258,7 @@ class BrowserManager:
             out.append(cand)
 
         # Playlists built in memory: saved locally, references made absolute.
-        if events.manifests:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            items = list(events.manifests.items())
-            paths: dict[str, Path] = {}
-            for i, (mem_url, text) in enumerate(items):
-                if kind := manifest_kind(text):
-                    paths[mem_url] = out_dir / f"playlist{i}.{'m3u8' if kind is MediaKind.HLS else 'mpd'}"
-            local = {u: path.as_uri() for u, path in paths.items()}
-            for i, (mem_url, text) in enumerate(items):
-                if mem_url not in local or (kind := manifest_kind(text)) is None:
-                    continue
-                fixed = localize_manifest(kind, text, page_url, local)
-                if fixed is None:
-                    log.info("Skipping in-memory playlist %s: it points at something other than http(s)", mem_url[:60])
-                    continue
-                paths[mem_url].write_text(fixed, encoding="utf-8")
-                info = inspect_manifest(kind, fixed, page_url)
-                out.append(MediaCandidate(url=local[mem_url], kind=kind, headers=headers, is_master=info.is_master,
-                                          drm=info.drm, live=info.live, from_player=True))
+        out += save_memory_manifests(events.manifests, page_url, out_dir, headers)
         return out
 
     async def _playback_state(self, page: Page) -> dict | None:

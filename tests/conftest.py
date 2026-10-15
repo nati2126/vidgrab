@@ -199,8 +199,10 @@ def media_server(tmp_path_factory) -> str:
     # Video in two renditions (the test player picks the low one, as a headless
     # player usually does) and audio.
     h264 = ["-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p", "-g", "50"]
+    vp9 = ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "200k", "-g", "50"]
     for track, src, codec in (("v/240p", "testsrc=size=320x240:rate=25", h264),
                               ("v/360p", "testsrc=size=480x360:rate=25", h264),
+                              ("vp9", "testsrc=size=320x240:rate=25", vp9),
                               ("a", "sine=frequency=440", ["-c:a", "aac", "-b:a", "64k"])):
         d = root / "fmp4" / track
         d.mkdir(parents=True)

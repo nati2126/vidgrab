@@ -1,0 +1,34 @@
+<!doctype html><title>Disguised VP9 Player</title>
+<video muted></video>
+<script>
+  // Like segments.html, but VP9 video only, so it plays in Playwright's own
+  // Chromium (no H.264 there), which the extension tests use. Numbered fMP4
+  // pieces served as "JPEGs" with a 128-byte fake header the player strips,
+  // fetched as playback needs them.
+  const HEADER = 128;
+  const v = document.querySelector('video');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  const get = async (url) => {
+    const r = await fetch(url);
+    return r.ok ? (await r.arrayBuffer()).slice(HEADER) : null;
+  };
+  const append = (sb, data) => new Promise((done) => {
+    sb.addEventListener('updateend', done, { once: true });
+    sb.appendBuffer(data);
+  });
+  const ahead = () => (v.buffered.length ? v.buffered.end(v.buffered.length - 1) - v.currentTime : 0);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  ms.addEventListener('sourceopen', async () => {
+    ms.duration = 60;
+    const sb = ms.addSourceBuffer('video/mp4; codecs="vp09.00.10.08"');
+    await append(sb, await get('/disguised/vp9/init.jpg'));
+    for (let n = 0; ; n++) {
+      while (ahead() > 8) await sleep(100);
+      const piece = await get(`/disguised/vp9/${n}.jpg`);
+      if (!piece) break;
+      await append(sb, piece);
+    }
+    ms.endOfStream();
+  });
+</script>

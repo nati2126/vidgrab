@@ -86,6 +86,17 @@ the vidgrab address in its options (`127.0.0.1:8765` by default); the cookies
 it sends are kept in memory for that job, never written to disk. DRM streams
 are still refused.
 
+The extension also looks inside the page (`page_hooks.js`), the same way
+vidgrab's own browser does. It finds playlists the page builds in memory, and
+asks the page's player (hls.js, Shaka, dash.js, video.js, JW Player) what it's
+playing. For players that stream piece by piece, it follows the bytes: for every
+chunk the player plays, it notes which response it came from and where. Only
+sizes, positions and fingerprints are sent, never the video. vidgrab then
+fetches the rest of the pieces itself, as you, at network speed. This works on
+the sites that block vidgrab's own browser, since your browser has already
+passed their checks. After updating vidgrab, reload the extension once on
+`chrome://extensions`.
+
 ### Sites that need a login
 
 vidgrab uses its own Chrome profile. Sign in there once and the session is reused:
@@ -113,7 +124,7 @@ Environment variables (all optional):
 | `VIDGRAB_DATA_DIR` | `%LOCALAPPDATA%\vidgrab` | Job DB, browser profile, temp, logs |
 | `VIDGRAB_PORT` / `VIDGRAB_HOST` | `8765` / `127.0.0.1` | |
 | `VIDGRAB_MAX_JOBS` | `3` | Concurrent downloads |
-| `VIDGRAB_CONNECTIONS` | `8` | Connections per download (HLS/DASH fragments, or byte ranges of one file) |
+| `VIDGRAB_CONNECTIONS` | `8` | Most connections per download (HLS/DASH fragments, or byte ranges of one file; adapts below this) |
 | `VIDGRAB_BROWSER_TIMEOUT` | `45` | Seconds to wait for a page's player to request media |
 | `VIDGRAB_CAPTURE_TIMEOUT` | `10800` | Upper limit for one MSE capture |
 | `VIDGRAB_CAPTURE_RATE` | `4` | Playback speed during capture (players may clamp it) |
@@ -157,7 +168,9 @@ vidgrab/
   follow.py     follow the bytes: match played data to responses, plan and fetch the pieces
   sites.py      per-site memory of what worked
   adfilter.py   EasyList ad blocking (adblock-rust) for the browser and extension captures
-extension/      the "Send to vidgrab" Chrome/Edge extension (Manifest V3)
+extension/      the "Send to vidgrab" Chrome/Edge extension (Manifest V3): background.js
+                (network view, sending), page_hooks.js (in the page: playlists, players,
+                follow the bytes), relay.js (page -> extension)
   static/       web UI
 ```
 
@@ -171,9 +184,13 @@ the page's headers (Referer, Origin, UA, custom `X-*` tokens) and cookies.
 
 **Speed.** Servers often cap each connection, so a plain file (a progressive
 MP4, YouTube's separate video and audio files, a sniffed CDN file) is split
-into byte ranges fetched over `VIDGRAB_CONNECTIONS` connections, through
-yt-dlp's own fragment downloader (same retries, resume and progress as HLS).
-Servers without range support get one connection, as before. Picking a quality
+into byte ranges fetched over several connections, through yt-dlp's own
+fragment downloader (same retries, resume and progress as HLS). How many
+adapts to the server. It starts at two and doubles while that makes the download
+faster, up to `VIDGRAB_CONNECTIONS`. If more connections bring nothing (the
+server caps each client, not each connection), it goes back to what helped.
+If the server answers "too many" (429/503/403), it halves the count and stays
+there. Servers without range support get one connection, as before. Picking a quality
 with **Choose quality…** and then downloading reuses that lookup instead of
 extracting the page twice. Files are assembled on the download folder's drive,
 so a finished file is renamed into place rather than copied across drives. For
@@ -190,6 +207,11 @@ in parallel with the page's cookies. Each piece the player already played must
 match byte for byte, and the result must be as long as the video. Otherwise
 vidgrab falls back to recording in real time. This needs the player to declare
 the video's length, so live streams are always recorded.
+
+Players that run their MediaSource in a background worker (possible since
+Chrome 108) are covered too. vidgrab hooks every worker a page starts. Since a
+worker's own network requests don't show up in the page's network events, it
+also keeps the worker's responses as evidence.
 
 A headless player starts on a low rendition, so before downloading vidgrab
 looks for a better one: when the piece URLs carry the rendition (`/720p/`,

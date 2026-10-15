@@ -1,6 +1,7 @@
 // Send to vidgrab: remembers the media requests each tab makes (with the
-// headers they carried) and, on click, hands the page + those requests + this
-// browser's cookies for them to the local vidgrab server.
+// headers they carried) and what the page hooks (page_hooks.js) found in it,
+// and, on click, hands the page + all that + this browser's cookies for it to
+// the local vidgrab server.
 //
 // Nothing leaves this machine: the only destination is the vidgrab server you
 // configure (127.0.0.1 by default). Encrypted DRM streams stay encrypted; vidgrab
@@ -17,13 +18,62 @@ const MAX_PER_TAB = 60;
 
 const sentHeaders = new Map(); // requestId -> headers we may need to replay
 const tabMedia = new Map(); // tabId -> Map(url -> {url, content_type, size, headers})
+// tabId -> what page_hooks.js reported: playlists built in memory, players'
+// sources, follow-the-bytes evidence, the video's length, a DRM signal
+const tabFound = new Map();
+const MAX_PLAYED = 2500;
 
 // The service worker sleeps when idle and loses memory; storage.session keeps
 // the per-tab lists across those restarts (and is wiped when the browser closes).
 const loaded = chrome.storage.session.get(null).then((all) => {
   for (const [key, items] of Object.entries(all)) {
     if (key.startsWith('tab:')) tabMedia.set(Number(key.slice(4)), new Map(items.map((i) => [i.url, i])));
+    if (key.startsWith('found:')) tabFound.set(Number(key.slice(6)), items);
   }
+});
+
+function foundIn(tabId) {
+  let f = tabFound.get(tabId);
+  if (!f) tabFound.set(tabId, (f = { manifests: {}, sources: [], played: [], duration: null, buffered: null, drm: false }));
+  return f;
+}
+
+const saveTimers = new Map();
+function persistFound(tabId) {
+  // Debounced: a playing video reports a chunk every few seconds.
+  clearTimeout(saveTimers.get(tabId));
+  saveTimers.set(tabId, setTimeout(() => {
+    saveTimers.delete(tabId);
+    const f = tabFound.get(tabId);
+    if (f) chrome.storage.session.set({ ['found:' + tabId]: f }).catch(() => {});  // best effort (quota)
+  }, 1000));
+}
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  const ev = msg && msg.vidgrab;
+  const tabId = sender.tab && sender.tab.id;
+  if (!ev || tabId == null || tabId < 0) return;
+  loaded.then(() => {
+    const f = foundIn(tabId);
+    if (ev.type === 'manifest' && typeof ev.text === 'string') {
+      if (Object.keys(f.manifests).length < 20) f.manifests[ev.url] = ev.text;
+    } else if (ev.type === 'source' && typeof ev.url === 'string') {
+      if (f.sources.length < 50 && !f.sources.some((s) => s.url === ev.url)) f.sources.push({ player: ev.player, url: ev.url });
+    } else if (ev.type === 'played' && ev.item) {
+      f.played.push(ev.item);
+      if (f.played.length > MAX_PLAYED) {
+        const i = f.played.findIndex((p) => !p.init);  // drop the oldest media chunk; keep init segments
+        f.played.splice(i >= 0 ? i : 0, 1);
+      }
+    } else if (ev.type === 'video' && ev.duration > 0) {
+      if (!f.duration || ev.duration >= f.duration) { f.duration = ev.duration; f.buffered = ev.buffered; }
+    } else if (ev.type === 'drm') {
+      f.drm = true;
+    } else {
+      return;
+    }
+    persistFound(tabId);
+  });
 });
 
 function persist(tabId) {
@@ -34,7 +84,9 @@ function persist(tabId) {
 
 function forget(tabId) {
   tabMedia.delete(tabId);
-  chrome.storage.session.remove('tab:' + tabId);
+  tabFound.delete(tabId);
+  clearTimeout(saveTimers.get(tabId));
+  chrome.storage.session.remove(['tab:' + tabId, 'found:' + tabId]);
   chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
 }
 
@@ -115,6 +167,7 @@ async function send(tab, { linkUrl = null, mediaUrl = null } = {}) {
   if (mediaUrl && /^https?:/.test(mediaUrl) && !media.some((m) => m.url === mediaUrl)) {
     media.unshift({ url: mediaUrl, content_type: null, size: null, headers: { Referer: pageUrl } });
   }
+  const found = linkUrl ? null : tabFound.get(tab.id);
   const body = {
     page_url: pageUrl,
     title: linkUrl ? null : tab.title || null,
@@ -122,6 +175,14 @@ async function send(tab, { linkUrl = null, mediaUrl = null } = {}) {
     quality: cfg.quality,
     media,
     cookies: await cookiesFor(new Set([pageUrl, ...media.map((m) => m.url)])),
+    ...(found ? {
+      sources: found.sources,
+      manifests: found.manifests,
+      played: [...found.played].sort((a, b) => a.seq - b.seq),  // reports arrive out of order
+      duration: found.duration,
+      buffered: found.buffered,
+      drm: found.drm,
+    } : {}),
   };
   const server = cfg.server.replace(/\/+$/, '');
   try {

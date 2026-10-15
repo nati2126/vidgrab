@@ -22,6 +22,7 @@ to unit-test; browser.py collects the evidence and runs the downloads.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import itertools
 import re
@@ -58,13 +59,29 @@ def signature(data: bytes) -> bytes:
 
 @dataclass
 class Body:
-    """A response the page received."""
+    """A response the page received. From the browser extension only its
+    length and a fingerprint of the part the player used arrive (`length`,
+    `tails`), not the bytes."""
 
     url: str
     headers: dict[str, str]  # request headers worth replaying
-    data: bytes
+    data: bytes | None
     range_start: int | None = None  # from the request's Range header
     total: int | None = None  # whole-resource size, from Content-Range
+    length: int | None = None  # when `data` isn't held
+    # offset -> (sha1 of the bytes from there to the end, their first 16 bytes)
+    tails: dict[int, tuple[str, bytes]] = field(default_factory=dict)
+
+    def size(self) -> int:
+        return len(self.data) if self.data is not None else (self.length or 0)
+
+    def tail(self, offset: int) -> tuple[str, bytes]:
+        if offset not in self.tails:
+            if self.data is None:
+                raise KeyError(offset)
+            rest = self.data[offset:]
+            self.tails[offset] = (sha1(rest), rest[:16])
+        return self.tails[offset]
 
 
 @dataclass
@@ -96,6 +113,8 @@ def locate(append: Append, bodies: list[Body]) -> Hit | None:
     """The response this chunk came from, newest first. The whole chunk must
     be inside the body, byte for byte."""
     for body in reversed(bodies):
+        if body.data is None:
+            continue
         start = 0
         while (offset := body.data.find(append.head, start)) >= 0:
             end = offset + append.size
@@ -222,9 +241,12 @@ def plan_track(appends: list[Append], hits: dict[int, Hit]) -> TrackPlan | None:
             if h.offset != pos:
                 return None
             pos += h.append.size
-        if pos != len(body.data):
+        if pos != body.size():
             return None
-        pieces.append((body, strip, sha1(body.data[strip:])))
+        try:
+            pieces.append((body, strip, body.tail(strip)[0]))
+        except KeyError:
+            return None
     if len(pieces) < MIN_NUMBERED or len({s for _, s, _ in pieces}) != 1:
         return None
     pattern = number_pattern([b.url for b, _, _ in pieces])
@@ -236,11 +258,49 @@ def plan_track(appends: list[Append], hits: dict[int, Hit]) -> TrackPlan | None:
         prefix=prefix, suffix=suffix, width=width, first=nums[0], step=nums[1] - nums[0], strip=strip,
         headers=pieces[0][0].headers,
         known={n: digest for n, (_, _, digest) in zip(nums, pieces)},
-        signatures={signature(b.data[strip:]) for b, _, _ in pieces},
+        signatures={signature(b.tail(strip)[1]) for b, _, _ in pieces},
     )
     if init.data is None:
         return None
     return TrackPlan(init.track, init.mime, source, init.data, len(pieces), **origin)
+
+
+def plans_from_evidence(played: list[dict], *, duration: float | None = None,
+                        buffered: float | None = None) -> list[TrackPlan] | None:
+    """Plans from what the browser extension saw in the user's own tab: per
+    appended chunk, which response it came from and where in it, plus
+    fingerprints, but not the bytes (only init segments come whole)."""
+    try:
+        bodies: dict[tuple, Body] = {}
+        tracks: dict[str, list[Append]] = {}
+        hits: dict[int, Hit] = {}
+        for e in played:
+            data = base64.b64decode(e["data"]) if e.get("data") else None
+            a = Append(str(e["track"]), str(e.get("mime") or ""), bool(e.get("init")), int(e["size"]), b"",
+                       str(e.get("digest") or ""), data)
+            tracks.setdefault(a.track, []).append(a)
+            if not e.get("url"):
+                continue
+            key = (e["url"], e.get("rangeStart"), e.get("bodyLength"))
+            body = bodies.get(key)
+            if body is None:
+                body = bodies[key] = Body(str(e["url"]), dict(e.get("headers") or {}), None,
+                                          e.get("rangeStart"), e.get("total"), length=int(e["bodyLength"]))
+            offset = int(e["offset"])
+            if e.get("tailSha1"):
+                body.tails[offset] = (str(e["tailSha1"]), base64.b64decode(e.get("tailHead") or ""))
+            hits[id(a)] = Hit(a, body, offset)
+    except (KeyError, TypeError, ValueError):
+        return None
+    plans = []
+    for appends in tracks.values():
+        plan = plan_track(appends, hits)
+        if plan is None:
+            return None
+        if isinstance(plan.source, NumberedPlan) and duration and buffered:
+            plan.expected_pieces = round(plan.pieces_seen * duration / buffered)
+        plans.append(plan)
+    return plans or None
 
 
 # ---- a better rendition ----------------------------------------------------------
@@ -458,3 +518,45 @@ async def _download_ranged(src: RangedPlan, out, get, connections, cancel, on_pr
             if sha1(fh.read(length)) != digest:
                 raise PlanFailed(f"bytes at {offset} differ from what the player played")
     return count
+
+
+async def fetch_tracks(
+    plans: list[TrackPlan], work_dir: Path, get: Get, *, report: Callable[..., None],
+    cancel: threading.Event | None = None, connections: int = 8, max_height: int | None = None,
+) -> list[tuple[TrackPlan, Path]]:
+    """Download every track's plan (in the best rendition on offer, up to
+    `max_height`), with progress reports. Raises PlanFailed if it doesn't hold up."""
+    from .models import JobStatus
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    upgraded = []
+    for plan in plans:
+        better, height = await upgrade(plan, get, max_height=max_height)
+        if height:
+            report(message=f"Found {height}p, better than the {plan.height}p the player picked")
+        upgraded.append(better)
+    plans = upgraded
+
+    done = [0.0] * len(plans)
+    written = [0] * len(plans)
+
+    def progress(i: int, plan: TrackPlan) -> Progress:
+        def on_progress(pieces: int, nbytes: int) -> None:
+            src = plan.source
+            if isinstance(src, RangedPlan):
+                done[i] = nbytes / src.size
+            elif plan.expected_pieces:
+                done[i] = min(0.99, pieces / plan.expected_pieces)
+            written[i] = nbytes
+            report(status=JobStatus.DOWNLOADING, progress=sum(done) / len(done) if any(done) else None,
+                   downloaded_bytes=sum(written),
+                   message=f"Downloading the stream's pieces directly ({sum(written) >> 20} MB)")
+        return on_progress
+
+    per_track = max(2, connections // len(plans))
+    outs = [work_dir / f"track{i}.{'webm' if plan.is_webm else 'mp4'}" for i, plan in enumerate(plans)]
+    await asyncio.gather(*(
+        download_plan(plan, out, get, connections=per_track, cancel=cancel, on_progress=progress(i, plan))
+        for i, (plan, out) in enumerate(zip(plans, outs))
+    ))
+    return list(zip(plans, outs))
