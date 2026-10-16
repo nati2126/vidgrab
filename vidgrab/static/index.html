@@ -417,6 +417,14 @@
   .switch input:disabled { cursor: default; } .switch input:disabled + span { opacity: .5; }
   .seg.small button { height: 26px; padding: 0 9px; font-size: 12.5px; }
   .set-note { margin-top: 10px; }
+  .tg-steps { margin: 6px 0 0; padding-left: 20px; font-size: 13px; color: var(--text-2); }
+  .tg-steps li + li { margin-top: 6px; }
+  .tg-steps a, .tg-txt a { color: var(--accent); }
+  .tg-txt { font-size: 13px; color: var(--text-2); }
+  .tg-txt strong { color: var(--text); }
+  .tg-code { display: inline-block; margin: 4px 0; padding: 2px 10px; border-radius: 6px; background: var(--line);
+             font: 600 20px/1.4 ui-monospace, "Cascadia Code", Consolas, monospace; letter-spacing: .12em; color: var(--text); }
+  .tg-err { margin-top: 6px; font-size: 12.5px; color: var(--bad); }
   .about { font-size: 12px; color: var(--text-3); }
 
   /* ---------- responsive & motion ---------- */
@@ -593,6 +601,10 @@
           <div class="txt"><strong>Downloads at the same time</strong><span>More finishes a long list sooner; fewer gives each one the full connection.</span></div>
           <div class="seg small" id="s-jobs" role="radiogroup" aria-label="Downloads at the same time"></div>
         </div>
+      </section>
+      <section class="set-sec" id="s-tg-sec">
+        <h3>Send links from your phone</h3>
+        <div id="s-tg"></div>
       </section>
       <section class="set-sec">
         <h3>Files</h3>
@@ -1464,6 +1476,8 @@ async function openSettings(focus) {
   setTheme(theme());
   renderYtdlpLine();
   $('#s-about').textContent = `vidgrab ${cfg.version}`;
+  $('#s-tg-sec').hidden = !cfg.local;
+  if (cfg.local) loadTelegram();
   setdlg.showModal();
   (focus ? $(focus) : $('[data-close]', setdlg))?.focus();
 }
@@ -1500,6 +1514,54 @@ $('#setform').addEventListener('submit', async (e) => {
     if (!cfg.restart_needed) toast('Settings saved', 'ok');
   } catch (err) { $('#s-err').textContent = err.message; }
 });
+
+// ---------- Telegram (links from the phone) ----------
+let tgTimer = null;
+function renderTelegram(t) {
+  clearTimeout(tgTimer);
+  const err = t.error ? `<div class="tg-err">${esc(t.error)}</div>` : '';
+  const bot = t.bot ? `<a href="https://t.me/${esc(t.bot)}" target="_blank" rel="noopener">@${esc(t.bot)}</a>` : 'your bot';
+  const off = '<button class="btn sm" type="button" id="tg-off">Disconnect</button>';
+  if (!t.connected) {
+    $('#s-tg').innerHTML = `<div class="tg-txt">Share a video link to your own Telegram bot, and vidgrab downloads it here. Set it up once:</div>
+      <ol class="tg-steps">
+        <li>In Telegram, open <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>, send <strong>/newbot</strong>, and pick any name.</li>
+        <li>Paste the token BotFather sends you:
+          <div class="folder-row"><input type="password" id="tg-token" spellcheck="false" autocomplete="off" placeholder="123456789:AAH…" aria-label="Bot token">
+          <button class="btn" type="button" id="tg-on">Connect</button></div></li>
+      </ol>${err}`;
+  } else if (!t.paired) {
+    $('#s-tg').innerHTML = `<div class="set-row"><div class="tg-txt">Connected to ${bot}. On your phone, open ${bot}, press <strong>Start</strong>, and send this code:<br>
+      <span class="tg-code">${esc(t.code)}</span></div>${off}</div>${err}`;
+    tgTimer = setTimeout(() => setdlg.open && loadTelegram(), 2000);  // until the phone sends the code
+  } else {
+    $('#s-tg').innerHTML = `<div class="set-row"><div class="tg-txt"><strong>On.</strong> Links ${esc(t.owner_name)} sends to ${bot} start downloading here, and the bot replies when each one is done.</div>${off}</div>${err}`;
+  }
+}
+const loadTelegram = () => api('GET', '/api/telegram').then(renderTelegram).catch(() => {});
+async function connectTelegram() {
+  const input = $('#tg-token'), btn = $('#tg-on');
+  if (!input.value.trim()) { input.focus(); return; }
+  btn.disabled = true;
+  btn.textContent = 'Checking…';
+  try { renderTelegram(await api('PUT', '/api/telegram', { token: input.value })); }
+  catch (err) {
+    btn.disabled = false;
+    btn.textContent = 'Connect';
+    $('#s-tg .tg-err')?.remove();
+    $('#s-tg').insertAdjacentHTML('beforeend', `<div class="tg-err">${esc(err.message)}</div>`);
+  }
+}
+$('#s-tg').addEventListener('click', async (e) => {
+  if (e.target.closest('#tg-on')) connectTelegram();
+  if (e.target.closest('#tg-off')) {
+    try { renderTelegram(await api('DELETE', '/api/telegram')); } catch (err) { toast(err.message); }
+  }
+});
+$('#s-tg').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.id === 'tg-token') { e.preventDefault(); connectTelegram(); }
+});
+setdlg.addEventListener('close', () => clearTimeout(tgTimer));
 
 loadSettings();
 onInput();

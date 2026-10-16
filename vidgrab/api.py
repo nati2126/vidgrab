@@ -31,6 +31,7 @@ from .models import QUALITIES, Job, JobOptions, valid_quality
 from .remux import snapshot
 from .reveal import reveal
 from .store import JobStore
+from .telegram import TelegramBridge
 from .updates import UpdateChecker
 
 log = logging.getLogger("vidgrab.api")
@@ -241,9 +242,13 @@ def create_app(
         app.state.updates = checker
         if settings.check_updates:
             checker.start()
+        telegram = TelegramBridge(settings, manager)
+        app.state.telegram = telegram
+        await telegram.start()
         try:
             yield
         finally:
+            await telegram.stop()
             await checker.stop()
             await manager.stop()
             if own:
@@ -547,6 +552,24 @@ def create_app(
         local_only("Opening the folder")
         settings.download_dir.mkdir(parents=True, exist_ok=True)
         reveal(settings.download_dir, select=False)
+
+    @app.get("/api/telegram", dependencies=auth)
+    def telegram_state(request: Request):
+        return request.app.state.telegram.state()
+
+    @app.put("/api/telegram", dependencies=auth)
+    async def telegram_connect(body: dict[str, Any], request: Request):
+        """Connect a Telegram bot (its token from @BotFather) for sending links from a phone."""
+        local_only("Connecting Telegram")
+        try:
+            return await request.app.state.telegram.connect(str(body.get("token") or ""))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.delete("/api/telegram", dependencies=auth)
+    async def telegram_disconnect(request: Request):
+        local_only("Disconnecting Telegram")
+        return await request.app.state.telegram.disconnect()
 
     @app.websocket("/api/events")
     async def events(ws: WebSocket):
