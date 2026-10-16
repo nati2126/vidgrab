@@ -42,7 +42,7 @@ class FakeBrowser:
         self.calls.append("cookies")
         return None
 
-    async def sniff(self, url, *, cancel, record_to=None, known_hosts=None):
+    async def sniff(self, url, *, cancel, record_to=None, known_hosts=None, allow_ads=False):
         self.calls.append("sniff")
         self.known_hosts = known_hosts
         return SniffResult(candidates=list(self.candidates), cookies=[], title=None, user_agent=None, drm=None,
@@ -178,3 +178,29 @@ async def test_forgetting_a_route_keeps_where_the_videos_come_from(settings, mem
     rec = memory.recall(URL)
     assert rec.route is None and rec.ytdlp_failures == 0
     assert rec.media_hosts == ["media-cdn.net"]
+
+
+async def test_a_stream_refused_with_403_is_retried_as_a_browser(monkeypatch):
+    from vidgrab.models import MediaCandidate, MediaKind
+    from vidgrab.pipeline import _fetch_candidate
+
+    calls = []
+
+    async def ytdlp(url, **kw):
+        calls.append(kw.get("impersonate", False))
+        if not kw.get("impersonate"):
+            raise engine.YtdlpFailed("Unable to download webpage: HTTP Error 403: Forbidden")
+        return "ok"
+
+    monkeypatch.setattr(engine, "impersonation_available", lambda: True)
+    cand = MediaCandidate(url="https://cdn.example/v.m3u8", kind=MediaKind.HLS)
+    assert await _fetch_candidate(ytdlp, cand, headers={}) == "ok" and calls == [False, True]
+
+    async def not_found(url, **kw):
+        calls.append(kw.get("impersonate", False))
+        raise engine.YtdlpFailed("HTTP Error 404: Not Found")
+
+    calls.clear()
+    with pytest.raises(engine.YtdlpFailed):
+        await _fetch_candidate(not_found, cand)
+    assert calls == [False]  # only a refusal is worth connecting like a browser

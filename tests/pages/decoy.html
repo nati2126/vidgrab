@@ -1,0 +1,16 @@
+<!doctype html><title>Decoy Player</title>
+<!-- The big "player" is a 3 s stand-in clip; the film only loads once a
+     server is picked. The buttons are run-together labels ("StreamXY") on an
+     <li> inside a zero-size <a>, like real server pickers. -->
+<div class="responsive-player" style="width:640px;height:360px">
+  <iframe src="/decoy_frame.html" width="640" height="360"></iframe>
+</div>
+<ul id="sourcetabs">
+  <a class="myLink" onclick="pick(this)"><li class="SourceButtons">StreamXY</li></a>
+</ul>
+<script>
+  function pick() {
+    document.querySelector('.responsive-player').innerHTML =
+      '<iframe src="/film_player.html" width="640" height="360"></iframe>';
+  }
+</script>

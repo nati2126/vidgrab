@@ -1,0 +1,15 @@
+<!doctype html><title>Player</title>
+<!-- Refuses to play unless its ad script loads (the tests' ad list blocks
+     /adscript/*), like players that show "Ad blocker detected". -->
+<div id="box"></div>
+<script>
+  function wall() {
+    document.getElementById('box').innerHTML =
+      '<p>Ad blocker detected</p><p>Please disable your ad blocker for this site and reload the page.</p>';
+  }
+  function play() {
+    document.getElementById('box').innerHTML = '<video id="v" controls preload="metadata" width="640" height="360"></video>';
+    document.getElementById('v').src = ['/fi', 'lm.mp4'].join('');
+  }
+</script>
+<script src="/adscript/ads.js" onload="play()" onerror="wall()"></script>

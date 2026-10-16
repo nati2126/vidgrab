@@ -360,3 +360,28 @@ def test_the_sites_usual_video_server_ranks_first():
     usual = _cand("https://s3.video-host.org/v/123.mp4", size=30_000_000)
     assert rank([other, usual])[0] is other
     assert rank([other, usual], hints=RankHints(known_hosts=["video-host.org"]))[0] is usual
+
+
+def test_ad_blocker_walls_are_recognised():
+    from vidgrab.media import adblock_wall
+
+    for wall in ("Ad blocker detected Please disable your ad blocker for this site",
+                 "AdBlock is enabled. Turn it off to watch.", "Please disable your adblocker to continue",
+                 "ADBLOCKER DETECTED!"):
+        assert adblock_wall(wall), wall
+    for fine in ("Watch now", "This video was blocked in your country", "Our ad policy", ""):
+        assert not adblock_wall(fine), fine
+
+
+def test_junk_is_dropped_only_when_something_better_exists():
+    from vidgrab.media import drop_junk, is_junk
+
+    decoy = _cand("https://site.example/player.mp4")
+    trailer = _cand("https://cdn.example/trailer.m3u8", MediaKind.HLS, duration=124.0, hidden=True)
+    cam = _cand("https://cams.example/live.m3u8", MediaKind.HLS, live=True)
+    film = _cand("https://cdn.example/film.m3u8", MediaKind.HLS, duration=5400.0)
+    lengths = {"https://site.example/player.mp4": 5.0}
+    assert is_junk(decoy, lengths) and is_junk(trailer) and is_junk(cam) and not is_junk(film)
+    assert drop_junk([decoy, trailer, cam, film], lengths) == [film]
+    assert drop_junk([decoy, trailer], lengths) == [decoy, trailer]  # nothing better: keep them
+    assert drop_junk([decoy, trailer], lengths, others=True) == []  # an embedded player is better

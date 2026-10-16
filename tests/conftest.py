@@ -29,7 +29,7 @@ def settings(tmp_path: Path) -> Settings:
     )
     s.ensure_dirs()
     # A tiny local filter list: tests never download EasyList.
-    s.adblock_list.write_text("[Adblock Plus 2.0]\n! Title: vidgrab tests\n/adserver/*\n", encoding="utf-8")
+    s.adblock_list.write_text("[Adblock Plus 2.0]\n! Title: vidgrab tests\n/adserver/*\n/adscript/*\n", encoding="utf-8")
     return s
 
 
@@ -166,6 +166,10 @@ def media_server(tmp_path_factory) -> str:
     _ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x120:rate=5", "-f", "lavfi", "-i", "sine",
             "-t", "30", "-c:v", "libx264", "-crf", "40", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "16k",
             "-shortest", str(root / "feature.mp4"))
+    # A 70 s film: long enough to count as "found it" (KEEP_LOOKING_UNDER).
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x120:rate=5", "-f", "lavfi", "-i", "sine",
+            "-t", "70", "-c:v", "libx264", "-crf", "40", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "16k",
+            "-shortest", str(root / "film.mp4"))
     _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-f", "lavfi", "-i", "sine",
             "-t", "3", "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", "-c:a", "aac",
             "-shortest", str(root / "promo.mp4"))

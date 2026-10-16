@@ -112,3 +112,6 @@ class MediaCandidate:
     # Length in seconds, when known: from the playlist itself, or from the
     # <video> element playing it.
     duration: float | None = None
+    # Requested by a frame nobody can see (a 0x0 iframe): pre-loaded trailers,
+    # ads and trackers, not the player the page shows.
+    hidden: bool = False

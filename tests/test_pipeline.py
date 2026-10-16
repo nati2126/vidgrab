@@ -313,3 +313,21 @@ async def test_the_film_not_the_bigger_promo_beside_it(settings, media_server):
     result = await run(settings, f"{media_server}/feature_and_promo.html")
     assert result.method == "browser-file"
     assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(30, abs=1)
+
+
+async def test_a_stand_in_clip_isnt_the_video_the_server_button_is(settings, media_server):
+    # The visible "player" is a 3 s clip; the film appears once "StreamXY" is picked.
+    result = await run(settings, f"{media_server}/decoy.html")
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(70, abs=1)
+
+
+async def test_a_trailer_preloading_in_a_hidden_frame_isnt_the_film(settings, media_server):
+    # A 60 s HLS trailer loads at once where nobody can see it; the film needs
+    # a click on the player box first.
+    result = await run(settings, f"{media_server}/hidden_trailer.html")
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(70, abs=1)
+
+
+async def test_a_player_that_wont_play_with_ads_blocked_gets_its_ads(settings, media_server):
+    result = await run(settings, f"{media_server}/adwall.html")
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(70, abs=1)

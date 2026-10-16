@@ -23,7 +23,15 @@ from .browser import BrowserManager, CapturedTrack
 from .capture import Capture
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, NoMediaFoundError, VidgrabError
-from .media import RankHints, classify, needs_login, safe_filename, save_memory_manifests, to_netscape_cookies
+from .media import (
+    KEEP_LOOKING_UNDER,
+    RankHints,
+    classify,
+    needs_login,
+    safe_filename,
+    save_memory_manifests,
+    to_netscape_cookies,
+)
 from .models import Job, JobStatus
 from .remux import FFmpegError, media_duration, mux_capture
 from .sites import SiteMemory, SiteRecord, Trace, site_key
@@ -66,6 +74,19 @@ class PipelineResult:
         return cls(res.files, method, res.title or title, impersonated=res.impersonated)
 
 
+async def _fetch_candidate(ytdlp, cand, **kw) -> engine.DownloadResult:
+    """Download a stream the page played. Some CDNs refuse anything that
+    doesn't connect like a browser (403); those get one more try connecting
+    like one, as the yt-dlp stage does for pages behind bot protection."""
+    try:
+        return await ytdlp(cand.url, **kw)
+    except engine.YtdlpFailed as e:
+        if "403" not in str(e) or not engine.impersonation_available():
+            raise
+        log.info("Stream refused (403); retrying as a browser: %s", cand.url[:160])
+        return await ytdlp(cand.url, impersonate=True, **kw)
+
+
 async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineResult | None:
     cap, job = ctx.capture, ctx.job
     work_dir = ctx.settings.tmp_dir / job.id
@@ -104,7 +125,8 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
             headers.setdefault("Referer", job.url)
             ctx.report(message=f"Downloading the {cand.kind.value.upper()} stream your browser played")
             try:
-                res = await ytdlp(cand.url, headers=headers, cookiefile=cookiefile, title=cap.title, allow_live=False)
+                res = await _fetch_candidate(ytdlp, cand, headers=headers, cookiefile=cookiefile, title=cap.title,
+                                             allow_live=False)
                 return PipelineResult(res.files, f"extension-{cand.kind.value}", cap.title, media_url=cand.url)
             except engine.LiveStreamSkipped:
                 log.info("Skipped live stream %s", cand.url[:200])
@@ -365,8 +387,26 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
     ctx.report(status=JobStatus.RESOLVING, message="Loading page in browser to find the stream", progress=None)
     # The page records its player from the start: if it only has a MediaSource
     # player, capture carries on with the same page (sniff.session).
+    allow_ads = bool(mem and mem.allow_ads)
     sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel, record_to=work_dir / "capture",
-                                    known_hosts=mem.media_hosts if mem else None)
+                                    known_hosts=mem.media_hosts if mem else None, allow_ads=allow_ads)
+    if sniff.adblock_wall and not allow_ads:
+        # "Ad blocker detected": the player won't play while ads are blocked.
+        # Let this page load its ads; ranking still tells the film from them.
+        if sniff.session:
+            await sniff.session.close()
+        ctx.report(message="The player won't play with ads blocked; loading the page again with ads allowed")
+        sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel, record_to=work_dir / "capture",
+                                        known_hosts=mem.media_hosts if mem else None, allow_ads=True)
+        trace.allow_ads = True
+    if allow_ads or trace.allow_ads:
+        # With its ads let in, the page plays plenty of them: a short clip or
+        # one in a hidden frame is never the video, so never the download.
+        sniff.candidates = [c for c in sniff.candidates
+                            if not (c.hidden or (c.duration and c.duration < KEEP_LOOKING_UNDER))]
+        if not sniff.candidates and not sniff.embeds:
+            errors.append("the player only plays after its ads, and vidgrab found only the ads "
+                          "(try the browser extension: play the video in Chrome, then send it to vidgrab)")
     if sniff.drm:
         raise DRMProtectedError(sniff.drm)
     if sniff.blocked and not sniff.candidates and not sniff.mse and not sniff.embeds:
@@ -405,7 +445,8 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
                 headers.setdefault("Referer", job.url)
                 ctx.report(message=f"Found {cand.kind.value.upper()} stream on page, downloading")
                 try:
-                    res = await ytdlp(cand.url, headers=headers, cookiefile=cookiefile, title=title, allow_live=False)
+                    res = await _fetch_candidate(ytdlp, cand, headers=headers, cookiefile=cookiefile, title=title,
+                                                 allow_live=False)
                     return PipelineResult(res.files, f"browser-{cand.kind.value}", title, media_url=cand.url)
                 except engine.LiveStreamSkipped:
                     log.info("Skipped live stream %s", cand.url[:200])

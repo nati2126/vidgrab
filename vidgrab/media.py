@@ -296,7 +296,30 @@ def score(c: MediaCandidate) -> float:
         s -= 80  # try every finished video first
     if c.from_player:
         s += 30  # the player itself said it's playing this
+    if c.hidden:
+        s -= 60  # played where nobody can see it
     return s
+
+
+# A video this short is a decoy "player" clip or an ad, not what the page is about.
+DECOY_SECONDS = 20.0
+# Until something at least this long (or of unknown length) turns up, vidgrab
+# keeps nudging the page's player and trying its server buttons.
+KEEP_LOOKING_UNDER = 60.0
+
+
+def is_junk(c: MediaCandidate, durations: dict[str, float] | None = None) -> bool:
+    """Hidden, live, or a decoy-short clip: worth keeping only if nothing else turns up."""
+    d = c.duration or (durations or {}).get(strip_query(c.url))
+    return c.hidden or c.live or (d is not None and d < DECOY_SECONDS)
+
+
+def drop_junk(candidates: list[MediaCandidate], durations: dict[str, float] | None = None,
+              *, others: bool = False) -> list[MediaCandidate]:
+    """Drop junk candidates when there's something better (a non-junk candidate,
+    or `others`: e.g. an embedded player yt-dlp knows)."""
+    keep = [c for c in candidates if not is_junk(c, durations)]
+    return keep if keep or others else candidates
 
 
 def strip_query(url: str) -> str:
@@ -389,6 +412,17 @@ _BLOCK_PAGE = re.compile(
 
 def needs_login(error: str) -> bool:
     return bool(_LOGIN_ERR.search(error))
+
+
+_ADBLOCK_WALL = re.compile(
+    r"ad[\s-]?block(?:er)?s?\s+(?:is\s+|was\s+)?(?:detected|enabled|active|on)\b"
+    r"|disable\s+(?:your\s+|the\s+)?ad[\s-]?block", re.I)
+
+
+def adblock_wall(text: str | None) -> bool:
+    """A player that refuses to play because ads are blocked ("Ad blocker
+    detected. Please disable your ad blocker...")."""
+    return bool(_ADBLOCK_WALL.search((text or "")[:4000]))
 
 
 def detect_block(title: str | None, text: str | None) -> str | None:

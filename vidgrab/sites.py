@@ -61,6 +61,7 @@ class Trace:
     impersonated: bool = False
     used_memory: str | None = None  # the remembered route this job acted on
     media_url: str | None = None  # where the downloaded video itself came from
+    allow_ads: bool = False  # the page's player only played with ads allowed
 
 
 @dataclass
@@ -73,6 +74,8 @@ class SiteRecord:
     ytdlp_tried_at: float = 0.0
     # Domains the site's videos came from, most recent first.
     media_hosts: list[str] = field(default_factory=list)
+    # Its player refuses to play with ads blocked ("ad blocker detected").
+    allow_ads: bool = False
     updated_at: float = field(default_factory=time.time)
 
     def skip_ytdlp(self, now: float | None = None) -> bool:
@@ -113,6 +116,8 @@ class SiteMemory:
         if route is not None:
             rec.wins = rec.wins + 1 if route == rec.route else 1
             rec.route = route
+        if trace.allow_ads:
+            rec.allow_ads = True
         if trace.media_url and (host := site_key(trace.media_url)) and host != rec.site:
             rec.media_hosts = [host, *(h for h in rec.media_hosts if h != host)][:MEDIA_HOSTS_KEPT]
         rec.updated_at = now

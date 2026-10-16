@@ -1,0 +1,10 @@
+<!doctype html><title>Hidden Trailer</title>
+<!-- A 60 s trailer pre-loads in an invisible frame at once; the film plays
+     only after a click on the (lazy) player box, which has no <video> yet. -->
+<iframe src="/trailer_frame.html" width="0" height="0" style="border:0"></iframe>
+<div id="main-player" style="width:640px;height:360px;background:#000;cursor:pointer"></div>
+<script>
+  document.getElementById('main-player').addEventListener('click', function () {
+    this.innerHTML = '<iframe src="/film_player.html" width="640" height="360"></iframe>';
+  }, { once: true });
+</script>

@@ -21,6 +21,7 @@ import logging
 import re
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,9 +34,12 @@ from .adfilter import AdFilter, install
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, NoMediaFoundError, VidgrabError
 from .media import (
+    KEEP_LOOKING_UNDER,
     RankHints,
+    adblock_wall,
     classify,
     detect_block,
+    drop_junk,
     inspect_manifest,
     manifest_kind,
     rank,
@@ -253,12 +257,23 @@ _STATE_JS = """
 }
 """
 
+# A frame's text without its scripts and styles, hidden parts included.
+_TEXT_JS = """
+() => {
+  if (!document.body) return '';
+  const copy = document.body.cloneNode(true);
+  copy.querySelectorAll('script, style, noscript, template, svg').forEach((e) => e.remove());
+  return copy.textContent.replace(/\s+/g, ' ').slice(0, 8000);
+}
+"""
+
 # How long each <video> on the page is, once it knows: the longest is the
 # page's main player, and a sniffed file's length tells a feature from an ad.
 _VIDEOS_JS = """
 () => [...document.querySelectorAll('video')]
   .filter((v) => isFinite(v.duration) && v.duration > 0)
-  .map((v) => ({ u: v.currentSrc || v.src || '', d: v.duration }))
+  .map((v) => { const r = v.getBoundingClientRect();
+    return { u: v.currentSrc || v.src || '', d: v.duration, a: r.width * r.height }; })
 """
 
 # What the page's players say they're playing (hooked ones, plus video.js and
@@ -303,15 +318,17 @@ _PLAYERS_JS = """
 # page) with data-vg-server=<n> and returns how many there are.
 _SERVERS_JS = r"""
 () => {
+  // "Server 2", "Stream SB", "Mirror", and run-together labels like "StreamST" / "StreamVOE".
   const label = /^(server|stream|mirror|source|player|host|link|option|watch)\b|\b(server|mirror)\s*\d*$/i;
-  const named = /server|mirror|btn-iframe|player-option|source-btn|embed-btn|host-btn/i;
+  const joined = /^(Server|Stream|Mirror|Source|Player|Host)[A-Z0-9]/;
+  const named = /server|mirror|btn-iframe|player-option|source[-_]?(btn|button)|embed-btn|host-btn/i;
   const looks = (el) => {
     const t = (el.innerText || '').trim();
     if (!t || t.length > 24) return false;
     const cls = typeof el.className === 'string' ? el.className : '';
     const tagged = named.test(el.id + ' ' + cls)
       || ['data-localize', 'data-embed', 'data-server', 'data-video', 'data-iframe'].some((a) => el.hasAttribute(a));
-    if (!label.test(t) && !tagged) return false;
+    if (!label.test(t) && !joined.test(t) && !tagged) return false;
     const href = el.getAttribute('href');
     if (el.tagName === 'A' && href && !/^(#|javascript:)/i.test(href.trim())) return false;
     const r = el.getBoundingClientRect();
@@ -450,11 +467,52 @@ PLAY_SELECTORS = (
     ".mejs__overlay-play",
     ".play-wrapper",
     "button[aria-label*='play' i]",
-    "[class*='play-button' i]",
-    "[class*='playbutton' i]",
-    "[class*='btn-play' i]",
-    "[class*='big-play' i]",
+    # Any element whose class names one, matched by whole class name (in
+    # _PLAY_PICK_JS): "btn-play" but not "btn-player", a source tab.
+    "[class*='play' i]",
 )
+# Class names of generic play buttons: play-button, playbutton, btn-play,
+# play-btn, big-play(-button), with any prefix (vjs-, my-...).
+PLAY_CLASS = r"^(?:[\w]+[-_])*(?:play[-_]?button|play[-_]?btn|btn[-_]?play|big[-_]?play(?:[-_]?button)?)$"
+
+# The first visible play button (PLAY_SELECTORS, in order) that sits on the
+# frame's main player, marked data-vg-play. Not one in a link to another page:
+# "play" icons on the related-videos thumbnails would load a different video.
+_PLAY_PICK_JS = r"""
+([sels, pattern]) => {
+  document.querySelectorAll('[data-vg-play]').forEach((e) => e.removeAttribute('data-vg-play'));
+  let box = null, best = 20000;
+  for (const el of document.querySelectorAll('video, iframe, [id*=player i], [class*=player i], .jwplayer, .plyr, .video-js')) {
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height > best) { best = r.width * r.height; box = r; }
+  }
+  const onPlayer = (r) => !box || (r.x + r.width / 2 >= box.left && r.x + r.width / 2 <= box.right
+                                   && r.y + r.height / 2 >= box.top && r.y + r.height / 2 <= box.bottom);
+  const leaves = (el) => {
+    const a = el.closest('a[href]');
+    if (!a || /^(#|javascript:)/i.test(a.getAttribute('href').trim())) return false;
+    return a.href.split('#')[0] !== location.href.split('#')[0];
+  };
+  // Source / server / episode tabs aren't play buttons: clicking the active
+  // one reloads the player.
+  const isSource = (el) => el.hasAttribute('data-source') || el.hasAttribute('data-server')
+    || /(episode|server|source|mirror)/i.test(typeof el.className === 'string' ? el.className : '');
+  const playClass = new RegExp(pattern, 'i');
+  for (const sel of sels) {
+    let els = [];
+    try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+    for (const el of els) {
+      if (sel === "[class*='play' i]" && ![...el.classList].some((c) => playClass.test(c))) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && onPlayer(r) && !leaves(el) && !isSource(el)) {
+        el.setAttribute('data-vg-play', '');
+        return true;
+      }
+    }
+  }
+  return false;
+}
+"""
 
 SERVER_CLICK_AFTER = 5.0  # nothing playing and no supported embed: try the page's server buttons
 SERVER_WAIT = 6.0  # time each server gets to produce a player before the next is tried
@@ -518,6 +576,8 @@ class SniffResult:
     # Players embedded from other sites that yt-dlp has an extractor for,
     # biggest on screen first.
     embeds: list[str] = field(default_factory=list)
+    # A player said "ad blocker detected": try again with sniff(allow_ads=True).
+    adblock_wall: bool = False
 
 
 @dataclass
@@ -692,6 +752,9 @@ class BrowserManager:
         self._last_used = time.monotonic()
         self._reaper: asyncio.Task | None = None
         self.login_open = False
+        # Pages whose players refuse to play with ads blocked: nothing is
+        # blocked for them (see sniff(allow_ads=True)).
+        self._ads_allowed: weakref.WeakSet = weakref.WeakSet()
 
     async def _launch(self, user_agent: str | None, *, headless: bool | None = None) -> BrowserContext:
         assert self._pw is not None
@@ -793,7 +856,12 @@ class BrowserManager:
         except Exception:  # e.g. a request with no frame
             main_document, source = False, None
         try:
-            if self.ads.blocks(request.url, source, request.resource_type, main_document=main_document):
+            allowed = False
+            try:
+                allowed = request.frame.page in self._ads_allowed
+            except Exception:
+                pass
+            if not allowed and self.ads.blocks(request.url, source, request.resource_type, main_document=main_document):
                 log.debug("Blocked ad request %s", request.url[:160])
                 await route.abort("blockedbyclient")
             else:
@@ -958,21 +1026,23 @@ class BrowserManager:
                 pass
         if attempt in (1, 3):
             for frame in page.frames:
-                for sel in PLAY_SELECTORS:
-                    try:
-                        loc = frame.locator(sel).first
-                        if await loc.is_visible(timeout=200):
-                            await loc.click(timeout=1500)
-                            return
-                    except Exception:
+                try:
+                    if not await frame.evaluate(_PLAY_PICK_JS, [list(PLAY_SELECTORS), PLAY_CLASS]):
                         continue
+                    await frame.locator("[data-vg-play]").first.click(timeout=1500)
+                    return
+                except Exception:
+                    continue
         if attempt in (2, 4):
             # Click the centre of the biggest video or iframe on the page.
             try:
                 box = await page.evaluate(
                     """() => {
                         let best = null, area = 0;
-                        for (const el of document.querySelectorAll('video, iframe')) {
+                        // Videos, iframes, and player boxes that only build their
+                        // player when clicked (lazy-loading players).
+                        const boxes = 'video, iframe, [id*=player i], [class*=player i], .jwplayer, .plyr, .video-js';
+                        for (const el of document.querySelectorAll(boxes)) {
                           const r = el.getBoundingClientRect();
                           if (r.width * r.height > area) { area = r.width * r.height; best = r; }
                         }
@@ -996,7 +1066,7 @@ class BrowserManager:
         return PageSession(page, events, rec)
 
     async def sniff(self, url: str, *, cancel: threading.Event, record_to: Path | None = None,
-                    known_hosts: list[str] | None = None) -> SniffResult:
+                    known_hosts: list[str] | None = None, allow_ads: bool = False) -> SniffResult:
         """Load the page and record every manifest / media-file response.
 
         With `record_to`, the page also records its player from the start. If
@@ -1005,7 +1075,10 @@ class BrowserManager:
         instead of loading the page a second time.
 
         Candidates are ranked using how long the page's videos are and
-        `known_hosts`, the servers the site's videos came from before."""
+        `known_hosts`, the servers the site's videos came from before.
+
+        `allow_ads`: block nothing on this page, for players that refuse to
+        play with ads blocked (the result's `adblock_wall` says so)."""
         found: list[MediaCandidate] = []
         hints = RankHints(known_hosts=list(known_hosts or []))
         segments: set[str] = set()
@@ -1028,6 +1101,7 @@ class BrowserManager:
                     headers=replay_headers(await resp.request.all_headers()),
                     content_type=resp.headers.get("content-type"),
                     size=size,
+                    hidden=await self._frame_hidden(resp.frame),
                 )
                 if kind in (MediaKind.HLS, MediaKind.DASH):
                     try:
@@ -1055,6 +1129,9 @@ class BrowserManager:
         else:
             events = _PageEvents()
             page = await self._new_page(events, capture=False)
+        if allow_ads:
+            self._ads_allowed.add(page)
+            log.info("Not blocking ads on %s (its player refuses to play otherwise)", url[:120])
         page.on("response", track)
         keep = False
         try:
@@ -1070,16 +1147,32 @@ class BrowserManager:
             servers_tried, last_server_click = 0, 0.0
             attempt = 0
             last_lengths = 0.0
+            mse_visible = False  # a MediaSource player you can see (not a hidden trailer's)
+            wall = False
             while loop.time() < deadline:
                 if cancel.is_set():
                     raise JobCancelled()
                 if loop.time() - last_lengths >= 1:
                     last_lengths = loop.time()
                     await self._video_lengths(page, hints)
+                    if events.mse and not mse_visible:
+                        mse_visible = await self._visible_mse(page)
+                    if not allow_ads and not wall and loop.time() - start >= 2:
+                        wall = await self._adblock_wall(page)
                 if events.drm or any(c.drm for c in found):
                     break
                 now = loop.time()
-                urls = {c.url for c in found} | set(events.manifests) | {u for _, u in events.sources}
+                # What counts as found: not a decoy clip, an ad, a live widget or a
+                # trailer playing in an invisible frame. Until something real turns
+                # up, keep nudging the player and trying the page's server buttons.
+                short = {k for k, d in hints.durations.items() if d < KEEP_LOOKING_UNDER}
+                urls = ({c.url for c in found if not (c.hidden or c.live or (c.duration and c.duration < KEEP_LOOKING_UNDER))}
+                        | set(events.manifests) | {u for _, u in events.sources})
+                urls = {u for u in urls if strip_query(u) not in short}
+                if not urls:
+                    first_hit = None
+                if wall and not urls:
+                    break  # "ad blocker detected": waiting won't change it
                 if urls:
                     first_hit = first_hit or now
                     if len(urls) != len(seen_urls):
@@ -1088,22 +1181,22 @@ class BrowserManager:
                     if (now - first_hit >= (MASTER_SETTLE_SECONDS if has_master else SETTLE_SECONDS)
                             or now - last_new >= QUIET_SECONDS):
                         break
-                elif events.mse_at and time.monotonic() - events.mse_at > MSE_GIVE_UP_SECONDS:
+                elif mse_visible and events.mse_at and time.monotonic() - events.mse_at > MSE_GIVE_UP_SECONDS:
                     break
                 elif now - start >= EMBED_CHECK_AFTER and now - last_embed_check >= 2 and (
                         last_embed_check := now) and (
-                        await self._supported_embeds(page) or await self._page_sources(page)):
+                        await self._supported_embeds(page) or await self._page_sources(page, ignore=short)):
                     log.info("Nothing playing yet, but there's a supported embedded player or a video "
                              "address in the page; using it")
                     break
-                elif not events.mse and now - start >= BLOCK_CHECK_AFTER and now - last_block_check >= 2:
+                elif not mse_visible and now - start >= BLOCK_CHECK_AFTER and now - last_block_check >= 2:
                     # A bot check / login wall won't turn into a video by waiting.
                     last_block_check = now
                     if detect_block(await _eval_quiet(page, "document.title"),
                                     await _eval_quiet(page, "document.body ? document.body.innerText : ''")):
                         break
-                if (not urls and not events.mse and now - start >= SERVER_CLICK_AFTER and servers_tried < MAX_SERVERS
-                        and now - last_server_click >= SERVER_WAIT):
+                if (not urls and not mse_visible and now - start >= SERVER_CLICK_AFTER and attempt >= 5
+                        and servers_tried < MAX_SERVERS and now - last_server_click >= SERVER_WAIT):
                     # A server picker: the player only appears once one is chosen.
                     if await self._click_server(page, servers_tried):
                         servers_tried += 1
@@ -1131,8 +1224,12 @@ class BrowserManager:
             embeds = await self._supported_embeds(page)
             if not found and embeds:
                 blocked = None  # the embedded player is what matters, not the outer page's text
+            wall = wall or (not allow_ads and await self._adblock_wall(page))
+            if wall:
+                log.info("A player on %s refuses to play with ads blocked", url[:120])
             drm = events.drm or next((f"protected manifest {c.url[:120]}" for c in found if c.drm), None)
-            keep = session is not None and bool(events.mse) and not found and not drm and not blocked
+            mse_visible = mse_visible or (bool(events.mse) and await self._visible_mse(page))
+            keep = session is not None and mse_visible and not found and not drm and not blocked
         finally:
             if not keep:
                 if session:
@@ -1144,13 +1241,16 @@ class BrowserManager:
             log.info("Video lengths on the page: player %s, %d source(s)",
                      _fmt_time(hints.player_duration), len(hints.durations))
         return SniffResult(
-            candidates=rank(found, segments, hints),
+            # (after ranking, which drops the pieces playlists list: those aren't
+            # "something better" than a short clip)
+            candidates=drop_junk(rank(found, segments, hints), hints.durations, others=bool(embeds)),
             cookies=cookies,
             title=(title or "").strip() or None,
             user_agent=ua,
             drm=drm,
-            mse=bool(events.mse),
+            mse=mse_visible,
             blocked=blocked,
+            adblock_wall=wall,
             session=session if keep else None,
             embeds=embeds,
         )
@@ -1185,6 +1285,8 @@ class BrowserManager:
             last_bytes, last_change = 0, start
             attempt = 0
             asked_top = False
+            servers_tried, last_server_click = 0, 0.0
+            give_up = start + self.settings.browser_timeout
             while True:
                 if cancel.is_set():
                     raise JobCancelled()
@@ -1218,11 +1320,18 @@ class BrowserManager:
                                  len(plans), state["t"], state["d"])
                         break
                 if not rec.tracks:
-                    if now - start > self.settings.browser_timeout:
+                    if now > give_up:
                         raise NoMediaFoundError("The player never started streaming media.")
                     if attempt < 5 and now - start >= 2 * attempt:
                         await self._nudge(page, attempt)
                         attempt += 1
+                    elif (attempt >= 5 and servers_tried < MAX_SERVERS and now - last_server_click >= SERVER_WAIT
+                          and now - start >= SERVER_CLICK_AFTER):
+                        # A server picker: the player only appears once one is chosen.
+                        last_server_click = now
+                        if await self._click_server(page, servers_tried):
+                            servers_tried += 1
+                            give_up = max(give_up, now + SERVER_WAIT + 2)
                 elif now - last_change > CAPTURE_STALL_SECONDS:
                     log.warning("Capture stalled for %ss; stopping", CAPTURE_STALL_SECONDS)
                     break
@@ -1292,21 +1401,70 @@ class BrowserManager:
                 videos = await frame.evaluate(_VIDEOS_JS) or []
             except Exception:
                 continue
+            hidden = await self._frame_hidden(frame)
             for v in videos:
                 d = float(v.get("d") or 0)
                 if d <= 0:
                     continue
-                hints.player_duration = max(hints.player_duration or 0.0, d)
+                if not hidden and (v.get("a") or 0) > 0:
+                    # Only a player you can see is the page's player (sites
+                    # pre-load trailers and ads in invisible ones).
+                    hints.player_duration = max(hints.player_duration or 0.0, d)
                 src = v.get("u") or ""
                 if src.startswith(("http://", "https://")):
                     key = strip_query(src)
                     hints.durations[key] = max(hints.durations.get(key, 0.0), d)
 
-    async def _page_sources(self, page: Page) -> bool:
-        """Does any frame name a video in its markup or through its player?"""
+    @staticmethod
+    async def _frame_hidden(frame: Any) -> bool:
+        """Is this a frame nobody can see (a 0x0 or display:none iframe)?"""
+        if frame is None or frame.parent_frame is None:
+            return False
+        try:
+            el = await frame.frame_element()
+            box = await el.bounding_box()
+            return not box or box["width"] < 2 or box["height"] < 2
+        except Exception:
+            return False
+
+    async def _visible_mse(self, page: Page) -> bool:
+        """Is a player you can see playing through MediaSource (a blob: video)?
+        Sites pre-load trailers with MediaSource in invisible frames."""
+        for frame in page.frames:
+            if await self._frame_hidden(frame):
+                continue
+            try:
+                if await frame.evaluate(
+                        "() => [...document.querySelectorAll('video')].some((v) =>"
+                        " ((v.currentSrc || '').startsWith('blob:') || v.srcObject)"  # (worker players: a handle)
+                        " && v.getBoundingClientRect().width * v.getBoundingClientRect().height > 0)"):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _adblock_wall(self, page: Page) -> bool:
+        """Does a player on the page refuse to play because ads are blocked?
+        (Its text, hidden parts included: a play() nudge can make the player
+        hide its message without it starting to play.)"""
         for frame in page.frames:
             try:
-                if any(not self.ads.blocks(i["url"], page.url, "media") for i in await frame.evaluate(_PLAYERS_JS) or []):
+                if adblock_wall(await frame.evaluate(_TEXT_JS)):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _page_sources(self, page: Page, ignore: set[str] | None = None) -> bool:
+        """Does any frame name a video in its markup or through its player?
+        (`ignore`: addresses, query stripped, known to be decoy-short clips.)"""
+        ignore = ignore or set()
+        for frame in page.frames:
+            if await self._frame_hidden(frame):
+                continue  # a trailer or an ad pre-loading where nobody can see it
+            try:
+                if any(not self.ads.blocks(i["url"], page.url, "media") and strip_query(i["url"]) not in ignore
+                       for i in await frame.evaluate(_PLAYERS_JS) or []):
                     return True
             except Exception:
                 continue
@@ -1335,8 +1493,12 @@ class BrowserManager:
         """Players embedded from other pages that yt-dlp has an extractor for
         (the outer page may have none), biggest on screen first."""
         found: dict[str, float] = {}
+        hidden: set[str] = set()  # players nobody can see: pre-loaded trailers and ads
         for frame in page.frames:
             if frame is not page.main_frame and frame.url:
+                if await self._frame_hidden(frame):
+                    hidden.add(frame.url)
+                    continue
                 found.setdefault(frame.url, 0.0)
             try:
                 for item in await frame.evaluate(_EMBEDS_JS) or []:
@@ -1344,8 +1506,9 @@ class BrowserManager:
                         found[item["src"]] = max(found.get(item["src"], 0.0), item.get("area") or 0.0)
             except Exception:
                 continue
-        urls = [u for u, _ in sorted(found.items(), key=lambda kv: -kv[1])
-                if u.startswith(("http://", "https://")) and u != page.url and not self.ads.blocks(u, page.url, "document")]
+        urls = [u for u, area in sorted(found.items(), key=lambda kv: -kv[1])
+                if u.startswith(("http://", "https://")) and u != page.url and not (u in hidden and not area)
+                and not self.ads.blocks(u, page.url, "document")]
         if not urls:
             return []
         supported = await asyncio.to_thread(lambda: [u for u in urls if engine.has_site_extractor(u)])
