@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -29,6 +30,37 @@ CHECK_EVERY = 24 * 60 * 60
 FIRST_CHECK_AFTER = 120  # let startup (and any resumed downloads) settle first
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
+
+# ---- uv: on PATH in a checkout, next to vidgrab in an installed copy ----------------
+
+def is_installed_copy(project_dir: Path = PROJECT_DIR) -> bool:
+    """Installed by vidgrab's setup program, which puts uv.exe in the app folder."""
+    return (project_dir / "uv.exe").is_file()
+
+
+def uv_exe(project_dir: Path = PROJECT_DIR) -> str | None:
+    if is_installed_copy(project_dir):
+        return str(project_dir / "uv.exe")
+    return shutil.which("uv")
+
+
+def uv_env(project_dir: Path = PROJECT_DIR) -> dict[str, str]:
+    """An installed copy keeps uv's Python and cache inside the app folder, so
+    uninstalling removes them (the setup program uses the same settings)."""
+    if not is_installed_copy(project_dir):
+        return {}
+    return {
+        "UV_CACHE_DIR": str(project_dir / ".uv-cache"),
+        "UV_PYTHON_INSTALL_DIR": str(project_dir / ".python"),
+        "UV_PYTHON_PREFERENCE": "only-managed",
+        "UV_PYTHON": "3.11",  # what vidgrab is tested on (setup.cmd says the same)
+    }
+
+
+def sync_args(project_dir: Path = PROJECT_DIR) -> list[str]:
+    # An installed copy has no use for the test tools.
+    return ["sync", "--quiet", "--no-dev"] if is_installed_copy(project_dir) else ["sync", "--quiet"]
 
 
 def parse_version(v: str) -> tuple[int, ...]:
@@ -147,7 +179,7 @@ class UpdateChecker:
 
     async def apply(self) -> UpdateState:
         """Bump yt-dlp in uv.lock. Installs on the next start's `uv sync`."""
-        uv = shutil.which("uv")
+        uv = uv_exe(self._project)
         if not uv or not (self._project / "uv.lock").exists():
             raise RuntimeError(
                 "Automatic updating needs uv and this project's uv.lock. "
@@ -160,6 +192,7 @@ class UpdateChecker:
                 subprocess.run,
                 [uv, "lock", "--upgrade-package", "yt-dlp"],
                 cwd=self._project, capture_output=True, text=True, timeout=300, **_NO_WINDOW,
+                env={**os.environ, **uv_env(self._project)},
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"uv lock failed: {(proc.stderr or proc.stdout).strip()[-500:]}")
@@ -184,13 +217,14 @@ def restart_command(pid: int, project_dir: Path = PROJECT_DIR, *, background: bo
     to replace."""
     tray = project_dir / ".venv" / "Scripts" / "vidgrab-tray.exe"
     launch = [str(tray), "--background"] if background else [str(tray)]
-    uv = shutil.which("uv") or "uv"
+    uv = uv_exe(project_dir) or "uv"
     code = (
-        "import ctypes, subprocess, time\n"
+        "import ctypes, os, subprocess, time\n"
         f"h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, {pid})\n"  # SYNCHRONIZE
         "if h: ctypes.windll.kernel32.WaitForSingleObject(h, 120000)\n"
         "time.sleep(1)\n"
-        f"subprocess.run([{uv!r}, 'sync', '--quiet'], cwd={str(project_dir)!r}, creationflags=0x08000000)\n"
+        f"subprocess.run([{uv!r}, *{sync_args(project_dir)!r}], cwd={str(project_dir)!r}, creationflags=0x08000000,"
+        f" env={{**os.environ, **{uv_env(project_dir)!r}}})\n"
         f"subprocess.Popen({launch!r}, cwd={str(project_dir)!r})\n"
     )
     pythonw = Path(sys.executable).with_name("pythonw.exe")
@@ -212,7 +246,7 @@ def lock_changed(data_dir: Path, project_dir: Path = PROJECT_DIR) -> bool:
     for a uv-managed checkout running from its own .venv."""
     lock = project_dir / "uv.lock"
     venv = (project_dir / ".venv").resolve()
-    if not lock.exists() or Path(sys.prefix).resolve() != venv or not shutil.which("uv"):
+    if not lock.exists() or Path(sys.prefix).resolve() != venv or not uv_exe(project_dir):
         return False
     stamp = data_dir / "synced-lock"
     seen = stamp.read_text().strip() if stamp.exists() else None

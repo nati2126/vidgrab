@@ -167,9 +167,12 @@ def remove_shortcuts(links: list[Path] | None = None) -> list[Path]:
 
 def ensure_shortcuts_once(data_dir: Path) -> None:
     """Make the shortcuts the first time vidgrab runs. Only once: if the
-    user deletes one later, it stays deleted."""
+    user deletes one later, it stays deleted. An installed copy leaves them
+    to its setup program (which asked the user, and removes them on uninstall)."""
+    from .updates import is_installed_copy
+
     marker = data_dir / "shortcuts-made"
-    if sys.platform != "win32" or marker.exists():
+    if sys.platform != "win32" or marker.exists() or is_installed_copy():
         return
     try:
         made = install_shortcuts(data_dir)

@@ -224,13 +224,13 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
     print(f"vidgrab {__version__}")
     line(True, "yt-dlp", yt_dlp.version.__version__)
     ff = settings.ffmpeg
-    line(bool(ff), "ffmpeg", ff or "not found. Install with `winget install Gyan.FFmpeg`")
-    for rt in ("node", "deno"):
-        if path := shutil.which(rt):
-            line(True, f"JS runtime ({rt})", path)
-            break
+    line(bool(ff), "ffmpeg", ff or "not found. Run `vidgrab setup` to fetch it")
+    from .engine import js_runtimes
+
+    if path := js_runtimes()["deno"].get("path") or shutil.which("deno") or shutil.which("node"):
+        line(True, "JS runtime", path)
     else:
-        line(False, "JS runtime", "install Node.js or Deno (needed by yt-dlp for YouTube)")
+        line(False, "JS runtime", "none: `uv sync` installs Deno (needed by yt-dlp for YouTube)")
     line(True, "browser channel", settings.browser_channel or "bundled chromium (no H.264/AAC; install Chrome for best results)")
 
     async def check_browser() -> str | None:
@@ -294,6 +294,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("login", help="sign in to a site in vidgrab's browser profile")
     p.add_argument("url", nargs="?")
     p.set_defaults(func=cmd_login)
+
+    p = sub.add_parser("setup", help="fetch what's missing (ffmpeg); the installer runs this")
+    p.set_defaults(func=lambda a, s: __import__("vidgrab.components", fromlist=["setup"]).setup(s))
 
     p = sub.add_parser("doctor", help="check dependencies")
     p.set_defaults(func=cmd_doctor)

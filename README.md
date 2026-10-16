@@ -18,15 +18,31 @@ Disney+, Prime Video, Spotify…), or a manifest declares Widevine, PlayReady,
 FairPlay or SAMPLE-AES, the job stops with status `DRM`. Plain AES-128 HLS isn't
 DRM (the key is served to every client) and works normally.
 
-## Setup (Windows)
+## Install (Windows 10/11)
 
-Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), ffmpeg, and Google Chrome.
-Node.js or Deno is needed for YouTube.
+Download **`vidgrab-setup-<version>.exe`** from the
+[Releases](../../releases) page and run it. No admin rights needed. Setup
+downloads what vidgrab runs on (Python, yt-dlp, a JavaScript runtime for
+YouTube, and ffmpeg if your PC has none: about 300 MB, a few minutes), then
+puts **vidgrab** in the Start menu (and on the Desktop, if you leave that
+ticked). It uses your Google Chrome, or Microsoft Edge, which every Windows PC
+has.
+
+Uninstall it from **Settings → Apps** like any other app. Your downloaded
+videos and vidgrab's settings (`%LOCALAPPDATA%idgrab`) stay.
+
+Windows may warn that the installer is from an unknown publisher (it isn't
+code-signed yet): choose **More info → Run anyway**.
+
+### From source
+
+Requires [uv](https://docs.astral.sh/uv/) and Google Chrome (or Edge).
 
 ```powershell
-winget install Gyan.FFmpeg      # if missing
-cd D:\github\downloader
+git clone <this repository> vidgrab
+cd vidgrab
 uv sync
+uv run vidgrab setup             # fetches ffmpeg if you have none
 uv run vidgrab doctor            # checks everything
 ```
 
@@ -36,8 +52,9 @@ on, start vidgrab from those (pin it to the taskbar if you like). If you
 delete them, `uv run vidgrab shortcuts` or **Settings → Add shortcuts** brings
 them back.
 
-No Chrome? Run `uv run playwright install chromium`. The bundled Chromium
-can't decode H.264/AAC, though, so many players won't start and capture fails.
+To build the installer yourself: `winget install JRSoftware.InnoSetup`, then
+`powershell -ExecutionPolicy Bypass -File installeruild.ps1`. Pushing a
+`v*` tag builds it on GitHub and publishes a release.
 
 ## Use
 
@@ -187,6 +204,8 @@ vidgrab/
   tray.py       system-tray app, notifications, start with Windows
   desktop.py    app window, Desktop/Start menu shortcuts, folder picker, play
   icon.py       the app icon, drawn at any size (tray, .ico, web, extension)
+  components.py fetches ffmpeg when the PC has none (`vidgrab setup`)
+installer/      the Windows installer (Inno Setup): vidgrab.iss, setup.cmd, build.ps1
   capture.py    turns what the browser extension saw into download candidates
   follow.py     follow the bytes: match played data to responses, plan and fetch the pieces
   sites.py      per-site memory of what worked

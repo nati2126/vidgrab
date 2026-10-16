@@ -53,6 +53,18 @@ class DownloadResult:
     impersonated: bool = False
 
 
+@functools.cache
+def js_runtimes() -> dict[str, dict[str, str]]:
+    runtimes: dict[str, dict[str, str]] = {"deno": {}, "node": {}}
+    try:
+        from deno import find_deno_bin
+
+        runtimes["deno"] = {"path": str(find_deno_bin())}
+    except Exception:  # not installed, or no binary for this platform
+        pass
+    return runtimes
+
+
 class _Logger:
     def debug(self, msg: str) -> None:
         # yt-dlp routes info-level output through debug() prefixed with "[debug] " only for real debug.
@@ -124,14 +136,15 @@ def _base_options(settings: Settings, cookiefile: Path | None = None) -> dict[st
         "logger": _Logger(),
         "socket_timeout": 30,
         "extractor_retries": 3,
-        # Node is installed far more often than Deno; yt-dlp needs one for YouTube.
-        "js_runtimes": {"deno": {}, "node": {}},
+        # yt-dlp needs a JavaScript runtime for YouTube: the Deno that comes
+        # with vidgrab (the `deno` package), else one on PATH.
+        "js_runtimes": js_runtimes(),
         "noplaylist": True,  # a watch URL that's also in a playlist means just that video
         "extract_flat": "in_playlist",  # a playlist URL is listed, not downloaded in one job
         "playlistend": settings.max_playlist_items,
     }
-    if settings.ffmpeg_path:
-        opts["ffmpeg_location"] = settings.ffmpeg_path
+    if settings.ffmpeg:
+        opts["ffmpeg_location"] = settings.ffmpeg  # also the copy `vidgrab setup` fetched
     if cookiefile:
         opts["cookiefile"] = str(cookiefile)
     elif settings.cookies_from_browser:

@@ -43,6 +43,11 @@ def _detect_browser_channel() -> str | None:
     ]
     if any(p.exists() for p in candidates) or shutil.which("google-chrome"):
         return "chrome"
+    # Edge comes with every Windows 10/11 PC and decodes H.264/AAC too.
+    edge = [Path(os.environ.get(k, "")) / "Microsoft/Edge/Application/msedge.exe"
+            for k in ("PROGRAMFILES(X86)", "PROGRAMFILES") if os.environ.get(k)]
+    if any(p.exists() for p in edge):
+        return "msedge"
     return None
 
 
@@ -118,7 +123,11 @@ class Settings:
 
     @property
     def ffmpeg(self) -> str | None:
-        return self.ffmpeg_path or shutil.which("ffmpeg")
+        """VIDGRAB_FFMPEG, else ffmpeg on PATH, else the copy `vidgrab setup` fetched."""
+        if found := self.ffmpeg_path or shutil.which("ffmpeg"):
+            return found
+        own = self.data_dir / "ffmpeg" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        return str(own) if own.is_file() else None
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.download_dir, self.tmp_dir, self.log_dir, self.profile_dir):

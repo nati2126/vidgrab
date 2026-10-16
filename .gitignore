@@ -7,3 +7,5 @@ dist/
 build/
 .ruff_cache/
 installer/output/
+installer/stage/
+installer/work/
