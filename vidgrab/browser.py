@@ -33,7 +33,6 @@ from .adfilter import AdFilter, install
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, NoMediaFoundError, VidgrabError
 from .media import (
-    AD_HOST_RE,
     classify,
     detect_block,
     inspect_manifest,

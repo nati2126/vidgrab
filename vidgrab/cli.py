@@ -131,7 +131,7 @@ def cmd_get(args: argparse.Namespace, settings: Settings) -> int:
                 cancel = threading.Event()
                 last = [0.0]
 
-                def report(**f):
+                def report(job=job, last=last, **f):
                     for k, v in f.items():
                         setattr(job, k, JobStatus(v) if k == "status" else v)
                     now = time.monotonic()

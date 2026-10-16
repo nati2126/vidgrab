@@ -326,4 +326,21 @@ mid-stream quality switch, and a ClearKey EME page that must be refused.
   now** in tray mode. Nothing installs without your click. Turn the check off
   in Settings (or `VIDGRAB_CHECK_UPDATES=false`); **Check now** is there too.
 
-Only download content you have the right to download.
+## Legal
+
+Only download content you have the right to download: your own videos,
+freely licensed ones, or where the site's terms and your local law allow it.
+vidgrab doesn't break DRM or solve "are you human" checks, and won't.
+
+## Contributing
+
+Bug reports for sites that don't work are very welcome; see
+[CONTRIBUTING.md](CONTRIBUTING.md). Security problems: [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE). vidgrab builds on [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+(Unlicense), [Playwright](https://playwright.dev) (Apache 2.0),
+[adblock-rust](https://github.com/brave/adblock-rust) (MPL 2.0) with
+[EasyList](https://easylist.to) (downloaded when vidgrab runs; GPLv3 /
+CC BY-SA 3.0), and [ffmpeg](https://ffmpeg.org).

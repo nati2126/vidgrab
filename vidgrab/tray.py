@@ -181,10 +181,10 @@ def run(settings: Settings, background: bool = False) -> int:
 
     import pystray
 
+    from . import updates
     from .cli import _server_url
     from .desktop import ensure_shortcuts_once, open_app
     from .reveal import reveal
-    from . import updates
 
     url = f"http://127.0.0.1:{settings.port}"
     if _server_url(settings):

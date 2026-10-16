@@ -1,0 +1,25 @@
+name: Something else is broken
+description: The app, the window, settings, the extension…
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: From `%LOCALAPPDATA%\vidgrab\logs\vidgrab.log`, around the time it happened.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: vidgrab 0.1.0, yt-dlp 2026.08.19, Windows 11

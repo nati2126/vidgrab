@@ -1,7 +1,16 @@
 import pytest
 
 from vidgrab.engine import format_selector, is_drm_message, quality_options, wants_impersonation
-from vidgrab.media import classify, detect_block, needs_login, inspect_manifest, rank, replay_headers, safe_filename, to_netscape_cookies
+from vidgrab.media import (
+    classify,
+    detect_block,
+    inspect_manifest,
+    needs_login,
+    rank,
+    replay_headers,
+    safe_filename,
+    to_netscape_cookies,
+)
 from vidgrab.models import MediaCandidate, MediaKind
 
 

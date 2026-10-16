@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: ffmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: Install
+        run: uv sync --locked
+      - name: Lint
+        run: uvx ruff check vidgrab tests
+      - name: Test
+        # Google Chrome comes with the runner; the tests only use local pages.
+        run: uv run pytest -q -m "not timing"
+      - name: Speed tests
+        # They compare speeds, and shared runners are noisy: one retry.
+        run: uv run pytest -q -m timing; if ($LASTEXITCODE) { uv run pytest -q -m timing }

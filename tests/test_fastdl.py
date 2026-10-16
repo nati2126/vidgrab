@@ -149,6 +149,7 @@ def test_server_without_ranges_gets_one_connection(settings, range_server):
     assert [r for r in range_server.requests if r and r != "bytes=0-0"] == []
 
 
+@pytest.mark.timing
 def test_parallel_is_faster_on_throttled_connections(settings, range_server, small_ranges):
     t = time.monotonic()
     _download(settings, range_server, connections=1)
@@ -234,6 +235,7 @@ def small_ranges(monkeypatch):
     monkeypatch.setattr(fastdl.Throttle, "WINDOW", 0.2)
 
 
+@pytest.mark.timing
 def test_ramps_up_on_per_connection_limits(settings, range_server, small_ranges):
     t = time.monotonic()
     res = _download(settings, range_server, connections=8)
