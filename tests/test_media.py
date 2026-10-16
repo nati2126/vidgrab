@@ -296,3 +296,67 @@ def test_ad_filter_without_a_list_uses_builtin_hosts(tmp_path):
     assert not f.active
     assert f.blocks("https://googleads.g.doubleclick.net/x", "https://site.example/", "script")
     assert not f.blocks("https://cdn.site.example/v.mp4", "https://site.example/", "media")
+
+
+# ---- lengths, and ranking by them ------------------------------------------------
+
+def test_playlist_lengths():
+    from vidgrab.media import inspect_manifest, iso_duration
+
+    vod = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n" + "#EXTINF:6.000,\nseg.ts\n" * 100 + "#EXTINF:4.5,\nlast.ts\n#EXT-X-ENDLIST\n"
+    assert inspect_manifest(MediaKind.HLS, vod, "https://x/v.m3u8").duration == 604.5
+    live = "#EXTM3U\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n"
+    info = inspect_manifest(MediaKind.HLS, live, "https://x/l.m3u8")
+    assert info.live and info.duration is None
+    master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n'
+    assert inspect_manifest(MediaKind.HLS, master).duration is None
+
+    mpd = '<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1H40M3.2S"></MPD>'
+    assert inspect_manifest(MediaKind.DASH, mpd).duration == 6003.2
+    assert iso_duration("PT45S") == 45 and iso_duration("P1DT1M") == 86460 and iso_duration("PT") is None
+    assert iso_duration("") is None and iso_duration("1:30") is None
+
+
+def _cand(url, kind=MediaKind.FILE, **kw):
+    return MediaCandidate(url=url, kind=kind, **kw)
+
+
+def test_the_stream_as_long_as_the_player_beats_a_bigger_ad():
+    from vidgrab.media import RankHints
+
+    ad = _cand("https://ads-cdn.example/promo.mp4?x=1", size=60_000_000)  # big, so size alone picks it
+    film = _cand("https://media.example/film.mp4", size=8_000_000)
+    assert rank([ad, film])[0] is ad  # length unknown: the old guess
+
+    hints = RankHints(player_duration=5400.0, durations={"https://ads-cdn.example/promo.mp4": 25.0,
+                                                         "https://media.example/film.mp4": 5400.0})
+    ranked = rank([ad, film], hints=hints)
+    assert ranked[0] is film and film.duration == 5400.0 and ad.duration == 25.0
+
+
+def test_a_preroll_in_the_main_player_doesnt_fool_the_ranking():
+    from vidgrab.media import RankHints
+
+    # The player has only shown the 30 s pre-roll so far; the film's own
+    # playlist says how long the film is.
+    ad = _cand("https://ads.example/pre.m3u8", MediaKind.HLS, duration=30.0)
+    film = _cand("https://cdn.example/film.m3u8", MediaKind.HLS, duration=3600.0)
+    assert rank([ad, film], hints=RankHints(player_duration=30.0))[0] is film
+
+
+def test_lengths_say_nothing_on_a_page_of_short_clips():
+    from vidgrab.media import length_score
+
+    assert length_score(8.0, 15.0, 15.0) == 0  # a 15 s page: everything is "ad-length"
+    assert length_score(None, 600.0, 600.0) == 0
+    assert length_score(598.0, 600.0, 600.0) > 0  # what the player plays
+    assert length_score(500.0, 600.0, None) < 0 and length_score(30.0, 600.0, None) < length_score(500.0, 600.0, None)
+
+
+def test_the_sites_usual_video_server_ranks_first():
+    from vidgrab.media import RankHints
+
+    other = _cand("https://cdn.other-ads.net/x.mp4", size=40_000_000)
+    usual = _cand("https://s3.video-host.org/v/123.mp4", size=30_000_000)
+    assert rank([other, usual])[0] is other
+    assert rank([other, usual], hints=RankHints(known_hosts=["video-host.org"]))[0] is usual

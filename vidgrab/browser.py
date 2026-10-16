@@ -33,6 +33,7 @@ from .adfilter import AdFilter, install
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, NoMediaFoundError, VidgrabError
 from .media import (
+    RankHints,
     classify,
     detect_block,
     inspect_manifest,
@@ -40,6 +41,7 @@ from .media import (
     rank,
     replay_headers,
     save_memory_manifests,
+    strip_query,
 )
 from .models import JobStatus, MediaCandidate, MediaKind
 
@@ -249,6 +251,14 @@ _STATE_JS = """
     rs: best.readyState,
   };
 }
+"""
+
+# How long each <video> on the page is, once it knows: the longest is the
+# page's main player, and a sniffed file's length tells a feature from an ad.
+_VIDEOS_JS = """
+() => [...document.querySelectorAll('video')]
+  .filter((v) => isFinite(v.duration) && v.duration > 0)
+  .map((v) => ({ u: v.currentSrc || v.src || '', d: v.duration }))
 """
 
 # What the page's players say they're playing (hooked ones, plus video.js and
@@ -985,14 +995,19 @@ class BrowserManager:
             page.on("response", rec.on_response)
         return PageSession(page, events, rec)
 
-    async def sniff(self, url: str, *, cancel: threading.Event, record_to: Path | None = None) -> SniffResult:
+    async def sniff(self, url: str, *, cancel: threading.Event, record_to: Path | None = None,
+                    known_hosts: list[str] | None = None) -> SniffResult:
         """Load the page and record every manifest / media-file response.
 
         With `record_to`, the page also records its player from the start. If
         all it has is a MediaSource player (nothing to hand to yt-dlp), the page
         stays open and is returned as `session`, so capture continues on it
-        instead of loading the page a second time."""
+        instead of loading the page a second time.
+
+        Candidates are ranked using how long the page's videos are and
+        `known_hosts`, the servers the site's videos came from before."""
         found: list[MediaCandidate] = []
+        hints = RankHints(known_hosts=list(known_hosts or []))
         segments: set[str] = set()
         pending: set[asyncio.Task] = set()
 
@@ -1021,6 +1036,7 @@ class BrowserManager:
                         body = ""
                     info = inspect_manifest(kind, body, resp.url)
                     cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
+                    cand.duration = info.duration
                     segments.update(info.segments)
                 found.append(cand)
                 log.info("Sniffed %s %s", kind.value, resp.url[:200])
@@ -1053,9 +1069,13 @@ class BrowserManager:
             last_embed_check = 0.0
             servers_tried, last_server_click = 0, 0.0
             attempt = 0
+            last_lengths = 0.0
             while loop.time() < deadline:
                 if cancel.is_set():
                     raise JobCancelled()
+                if loop.time() - last_lengths >= 1:
+                    last_lengths = loop.time()
+                    await self._video_lengths(page, hints)
                 if events.drm or any(c.drm for c in found):
                     break
                 now = loop.time()
@@ -1098,6 +1118,7 @@ class BrowserManager:
 
             if pending:
                 await asyncio.wait(pending, timeout=5)
+            await self._video_lengths(page, hints)
             title = await _eval_quiet(page, _TITLE_JS)
             ua = await _eval_quiet(page, "navigator.userAgent")
             found += await self._page_candidates(
@@ -1119,8 +1140,11 @@ class BrowserManager:
                 else:
                     await _safe_close(page)
 
+        if hints.player_duration or hints.durations:
+            log.info("Video lengths on the page: player %s, %d source(s)",
+                     _fmt_time(hints.player_duration), len(hints.durations))
         return SniffResult(
-            candidates=rank(found, segments),
+            candidates=rank(found, segments, hints),
             cookies=cookies,
             title=(title or "").strip() or None,
             user_agent=ua,
@@ -1244,10 +1268,13 @@ class BrowserManager:
         first 64 KB only, so a big video file isn't downloaded just to look."""
         try:
             resp = await page.context.request.get(url, headers={**headers, "Range": "bytes=0-65535"}, timeout=15_000)
-            head = (await resp.body())[:65536] if resp.ok else b""
+            body = await resp.body() if resp.ok else b""
             await resp.dispose()
-            if not manifest_kind(head.decode("utf-8", "replace")):
+            if not manifest_kind(body[:65536].decode("utf-8", "replace")):
                 return ""
+            # A server that ignored the range sent the whole playlist (keep all
+            # of it: a long one's end marker is what says it isn't live).
+            head = body[:2_000_000]
             if resp.status == 206:  # playlists are small: fetch it whole
                 resp = await page.context.request.get(url, headers=headers, timeout=15_000)
                 head = (await resp.body())[:2_000_000] if resp.ok else b""
@@ -1255,6 +1282,25 @@ class BrowserManager:
             return head.decode("utf-8", "replace")
         except Exception:
             return ""
+
+    async def _video_lengths(self, page: Page, hints: RankHints) -> None:
+        """Note every frame's <video> lengths in `hints`: the longest seen so
+        far as the player's, and each http(s) source's own. Longest wins, so a
+        pre-roll ad playing in the main player first doesn't hide the film."""
+        for frame in page.frames:
+            try:
+                videos = await frame.evaluate(_VIDEOS_JS) or []
+            except Exception:
+                continue
+            for v in videos:
+                d = float(v.get("d") or 0)
+                if d <= 0:
+                    continue
+                hints.player_duration = max(hints.player_duration or 0.0, d)
+                src = v.get("u") or ""
+                if src.startswith(("http://", "https://")):
+                    key = strip_query(src)
+                    hints.durations[key] = max(hints.durations.get(key, 0.0), d)
 
     async def _page_sources(self, page: Page) -> bool:
         """Does any frame name a video in its markup or through its player?"""
@@ -1348,6 +1394,7 @@ class BrowserManager:
                     cand.kind = mk
                     info = inspect_manifest(mk, text, url)
                     cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
+                    cand.duration = info.duration
             out.append(cand)
 
         # Playlists built in memory: saved locally, references made absolute.

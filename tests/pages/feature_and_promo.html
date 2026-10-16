@@ -1,0 +1,8 @@
+<!doctype html><title>Feature With A Promo</title>
+<!-- A film page with an ad slot beside it. The player gets its address from
+     script (so yt-dlp can't see it). The promo is a much bigger file than the
+     film, so a guess by size picks the ad; the players' lengths say the page
+     is about the 30 s film. -->
+<video id="film" controls preload="metadata" width="640" height="360"></video>
+<iframe src="/promo_frame.html" width="300" height="250"></iframe>
+<script>document.getElementById('film').src = ['/fea', 'ture.mp4'].join('');</script>

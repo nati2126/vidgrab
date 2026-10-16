@@ -82,6 +82,9 @@ def classify(url: str, content_type: str | None) -> MediaKind | None:
 class ManifestInfo:
     is_master: bool = False
     drm: bool = False
+    # Seconds: the sum of a finished HLS playlist's pieces, or a DASH
+    # manifest's mediaPresentationDuration.
+    duration: float | None = None
     # A media playlist with no end marker: a live stream. On a page that's meant
     # to hold a normal video, that's almost always a live-cam ad widget.
     live: bool = False
@@ -91,6 +94,18 @@ class ManifestInfo:
 
 
 _HLS_URI_ATTR = re.compile(r'URI="([^"]+)"')
+_EXTINF = re.compile(r"^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)", re.M)
+_ISO_DURATION = re.compile(
+    r"^P(?:(?P<d>[\d.]+)D)?(?:T(?:(?P<h>[\d.]+)H)?(?:(?P<m>[\d.]+)M)?(?:(?P<s>[\d.]+)S)?)?$")
+
+
+def iso_duration(value: str | None) -> float | None:
+    """Seconds in an ISO 8601 duration like PT1H40M3.2S (as DASH writes them)."""
+    m = _ISO_DURATION.match((value or "").strip())
+    if not m or not any(m.groupdict().values()):
+        return None
+    parts = {k: float(v) for k, v in m.groupdict().items() if v}
+    return parts.get("d", 0) * 86400 + parts.get("h", 0) * 3600 + parts.get("m", 0) * 60 + parts.get("s", 0)
 
 
 def inspect_manifest(kind: MediaKind, body: str, url: str = "") -> ManifestInfo:
@@ -110,6 +125,8 @@ def inspect_manifest(kind: MediaKind, body: str, url: str = "") -> ManifestInfo:
         )
         if not info.is_master and "#EXTINF" in body:
             info.live = "#EXT-X-ENDLIST" not in body
+            if not info.live:
+                info.duration = sum(float(x) for x in _EXTINF.findall(body)) or None
             for line in body.splitlines():
                 line = line.strip()
                 refs = _HLS_URI_ATTR.findall(line) if line.startswith("#EXT-X-PART") or line.startswith("#EXT-X-MAP") else ([line] if line and not line.startswith("#") else [])
@@ -117,10 +134,13 @@ def inspect_manifest(kind: MediaKind, body: str, url: str = "") -> ManifestInfo:
                     info.segments.add(strip_query(urljoin(url, ref)))
         return info
     if kind is MediaKind.DASH:
+        live = bool(re.search(r'<MPD\b[^>]*\btype="dynamic"', body))
+        found = re.search(r'<MPD\b[^>]*\bmediaPresentationDuration="([^"]+)"', body)
         return ManifestInfo(
             is_master=True,
             drm=bool(re.search(r"<(?:\w+:)?ContentProtection\b", body)),
-            live=bool(re.search(r'<MPD\b[^>]*\btype="dynamic"', body)),
+            live=live,
+            duration=None if live or not found else iso_duration(found[1]),
         )
     return ManifestInfo()
 
@@ -212,6 +232,55 @@ def replay_headers(headers: dict[str, str]) -> dict[str, str]:
     return out
 
 
+_SECOND_LEVEL = {"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or", "go"}
+
+
+def site_key(url: str) -> str:
+    """example.com for https://www.example.com/watch/1 and https://m.example.co.uk/..."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    labels = host.split(".")
+    if len(labels) <= 2 or host.replace(".", "").isdigit():
+        return host
+    keep = 3 if len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL else 2
+    return ".".join(labels[-keep:])
+
+
+@dataclass
+class RankHints:
+    """What the page says about its video, and what worked on the site before."""
+
+    # The page's main player: the longest <video> on it, in seconds.
+    player_duration: float | None = None
+    # <video> elements' lengths by source address (query stripped).
+    durations: dict[str, float] = field(default_factory=dict)
+    # Where this site's videos came from last times (registrable domains).
+    known_hosts: list[str] = field(default_factory=list)
+
+
+# Below this, lengths say little: a page of 15 s clips is all "ad-length".
+LENGTH_MIN_ANCHOR = 20.0
+KNOWN_HOST_BONUS = 25.0
+
+
+def length_score(duration: float | None, anchor: float | None, player: float | None) -> float:
+    """How a candidate's length compares with the video the page is about.
+
+    `anchor` is the longest length anything on the page has (the player, or a
+    candidate). The main feature is about that long; ads, previews and
+    trailers are much shorter. A candidate exactly as long as the player is
+    almost certainly what it's playing."""
+    if not duration or not anchor or anchor < LENGTH_MIN_ANCHOR:
+        return 0.0
+    if player and abs(duration - player) <= max(3.0, 0.05 * player) and duration >= 0.5 * anchor:
+        return 45.0  # what the player is playing
+    ratio = duration / anchor
+    if ratio < 0.5:
+        return -70.0  # an ad, a preview, a trailer
+    if ratio < 0.9:
+        return -15.0
+    return 0.0
+
+
 def score(c: MediaCandidate) -> float:
     s = {MediaKind.HLS: 60.0, MediaKind.DASH: 70.0, MediaKind.FILE: 40.0}[c.kind]
     if c.is_master:
@@ -235,16 +304,29 @@ def strip_query(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}{parts.path}"
 
 
-def rank(candidates: list[MediaCandidate], segments: set[str] | None = None) -> list[MediaCandidate]:
+def rank(candidates: list[MediaCandidate], segments: set[str] | None = None,
+         hints: RankHints | None = None) -> list[MediaCandidate]:
     """Score, dedupe on URL-without-query, and sort best first. `segments` are
-    URLs some sniffed playlist listed as its pieces; those aren't whole files."""
+    URLs some sniffed playlist listed as its pieces; those aren't whole files.
+    `hints` add the page's video length and the site's usual video servers."""
     segments = segments or set()
-    best: dict[str, MediaCandidate] = {}
+    hints = hints or RankHints()
+    kept = []
     for c in candidates:
         key = strip_query(c.url)
         if c.kind is MediaKind.FILE and key in segments:
             continue
-        c.score = score(c)
+        if c.duration is None and key in hints.durations:
+            c.duration = hints.durations[key]
+        kept.append((key, c))
+    lengths = [c.duration for _, c in kept if c.duration and not c.live]
+    anchor = max([*lengths, hints.player_duration or 0.0]) or None
+    known = set(hints.known_hosts)
+    best: dict[str, MediaCandidate] = {}
+    for key, c in kept:
+        c.score = score(c) + length_score(c.duration, anchor, hints.player_duration)
+        if known and site_key(c.url) in known:
+            c.score += KNOWN_HOST_BONUS
         if key not in best or c.score > best[key].score:
             best[key] = c
     return sorted(best.values(), key=lambda c: c.score, reverse=True)

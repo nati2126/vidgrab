@@ -23,7 +23,7 @@ from .browser import BrowserManager, CapturedTrack
 from .capture import Capture
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, NoMediaFoundError, VidgrabError
-from .media import classify, needs_login, safe_filename, save_memory_manifests, to_netscape_cookies
+from .media import RankHints, classify, needs_login, safe_filename, save_memory_manifests, to_netscape_cookies
 from .models import Job, JobStatus
 from .remux import FFmpegError, media_duration, mux_capture
 from .sites import SiteMemory, SiteRecord, Trace, site_key
@@ -55,6 +55,9 @@ class PipelineResult:
     # A playlist/channel: {"url", "title"} per video, queued as separate jobs.
     entries: list[dict] = field(default_factory=list)
     impersonated: bool = False
+    # The stream address the video was downloaded from, when the page's media
+    # was used (site memory learns which server serves the site's videos).
+    media_url: str | None = None
 
     @classmethod
     def from_download(cls, res: engine.DownloadResult, method: str, title: str | None = None) -> PipelineResult:
@@ -90,7 +93,9 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
         ctx.report(message="Checking the streams your browser played")
         cap.candidates = save_memory_manifests(cap.manifests, job.url, work_dir / "manifests",
                                                {"Referer": job.url, **ua}) + cap.candidates
-        cands = await asyncio.to_thread(capture_mod.inspect, cap, cookiefile)
+        hints = RankHints(player_duration=cap.duration,
+                          known_hosts=ctx.sites.recall(job.url).media_hosts if ctx.sites else [])
+        cands = await asyncio.to_thread(capture_mod.inspect, cap, cookiefile, hints=hints)
         if drm := next((c for c in cands if c.drm), None):
             raise DRMProtectedError(f"protected manifest {drm.url[:120]}")
         for cand in cands[:MAX_CANDIDATES]:
@@ -100,7 +105,7 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
             ctx.report(message=f"Downloading the {cand.kind.value.upper()} stream your browser played")
             try:
                 res = await ytdlp(cand.url, headers=headers, cookiefile=cookiefile, title=cap.title, allow_live=False)
-                return PipelineResult(res.files, f"extension-{cand.kind.value}", cap.title)
+                return PipelineResult(res.files, f"extension-{cand.kind.value}", cap.title, media_url=cand.url)
             except engine.LiveStreamSkipped:
                 log.info("Skipped live stream %s", cand.url[:200])
             except (engine.YtdlpUnsupported, engine.YtdlpFailed) as e:
@@ -238,6 +243,7 @@ async def run_pipeline(ctx: JobContext) -> PipelineResult:
         raise
     if ctx.sites:
         trace.impersonated = result.impersonated
+        trace.media_url = result.media_url
         ctx.sites.learn(ctx.job.url, result.method, trace)
     return result
 
@@ -359,7 +365,8 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
     ctx.report(status=JobStatus.RESOLVING, message="Loading page in browser to find the stream", progress=None)
     # The page records its player from the start: if it only has a MediaSource
     # player, capture carries on with the same page (sniff.session).
-    sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel, record_to=work_dir / "capture")
+    sniff = await ctx.browser.sniff(job.url, cancel=ctx.cancel, record_to=work_dir / "capture",
+                                    known_hosts=mem.media_hosts if mem else None)
     if sniff.drm:
         raise DRMProtectedError(sniff.drm)
     if sniff.blocked and not sniff.candidates and not sniff.mse and not sniff.embeds:
@@ -399,7 +406,7 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
                 ctx.report(message=f"Found {cand.kind.value.upper()} stream on page, downloading")
                 try:
                     res = await ytdlp(cand.url, headers=headers, cookiefile=cookiefile, title=title, allow_live=False)
-                    return PipelineResult(res.files, f"browser-{cand.kind.value}", title)
+                    return PipelineResult(res.files, f"browser-{cand.kind.value}", title, media_url=cand.url)
                 except engine.LiveStreamSkipped:
                     log.info("Skipped live stream %s", cand.url[:200])
                     live_skipped += 1

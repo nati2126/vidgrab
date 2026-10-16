@@ -29,9 +29,11 @@ def test_site_key(url, key):
 
 
 class FakeBrowser:
-    def __init__(self, *, mse: bool = True):
+    def __init__(self, *, mse: bool = True, candidates=None):
         self.mse = mse
+        self.candidates = candidates or []
         self.calls: list[str] = []
+        self.known_hosts: list | None = None
 
     async def warm_up(self) -> None:
         pass
@@ -40,9 +42,11 @@ class FakeBrowser:
         self.calls.append("cookies")
         return None
 
-    async def sniff(self, url, *, cancel, record_to=None):
+    async def sniff(self, url, *, cancel, record_to=None, known_hosts=None):
         self.calls.append("sniff")
-        return SniffResult(candidates=[], cookies=[], title=None, user_agent=None, drm=None, mse=self.mse)
+        self.known_hosts = known_hosts
+        return SniffResult(candidates=list(self.candidates), cookies=[], title=None, user_agent=None, drm=None,
+                           mse=self.mse)
 
 
 @pytest.fixture
@@ -61,7 +65,7 @@ def world(monkeypatch, tmp_path):
 
     def fake_download(url, settings, **kw):
         calls.append(("ytdlp", kw))
-        o = outcome["ytdlp"]
+        o = outcome.get(url, outcome["ytdlp"])
         if isinstance(o, Exception):
             raise o
         return o
@@ -143,3 +147,34 @@ async def test_failure_after_acting_on_memory_forgets_the_site(settings, memory,
         await run(settings, memory, FakeBrowser(mse=False))
     assert memory.recall(URL).route is None
     assert memory.list() == []
+
+
+async def test_learns_where_the_video_comes_from_and_passes_it_to_the_browser(settings, memory, world, tmp_path):
+    from vidgrab.models import MediaCandidate, MediaKind
+
+    _, outcome = world
+    stream = "https://edge7.media-cdn.net/hls/42/index.m3u8"
+    outcome[stream] = engine.DownloadResult([tmp_path / "v.mp4"], "t")
+    browser = FakeBrowser(mse=False, candidates=[MediaCandidate(url=stream, kind=MediaKind.HLS)])
+    res = await run(settings, memory, browser)
+    assert res.method == "browser-hls" and res.media_url == stream
+    assert browser.known_hosts == []  # nothing known the first time
+    assert memory.recall(URL).media_hosts == ["media-cdn.net"]
+
+    browser = FakeBrowser(mse=False, candidates=[MediaCandidate(url=stream, kind=MediaKind.HLS)])
+    await run(settings, memory, browser)
+    assert browser.known_hosts == ["media-cdn.net"]  # the next job ranks its streams first
+
+
+async def test_forgetting_a_route_keeps_where_the_videos_come_from(settings, memory, world):
+    _, outcome = world
+    rec = memory.recall(URL)
+    rec.route, rec.ytdlp_failures, rec.ytdlp_tried_at = "bytes", 2, time.time()
+    rec.media_hosts = ["media-cdn.net"]
+    memory.store.save_site(rec.site, rec.to_dict())
+    outcome["capture"] = NoMediaFoundError("nothing")
+    with pytest.raises(NoMediaFoundError):
+        await run(settings, memory, FakeBrowser(mse=False))
+    rec = memory.recall(URL)
+    assert rec.route is None and rec.ytdlp_failures == 0
+    assert rec.media_hosts == ["media-cdn.net"]

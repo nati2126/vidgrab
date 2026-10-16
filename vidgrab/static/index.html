@@ -1267,6 +1267,7 @@ async function showSites() {
       skips && '<span class="tag fast">Skips yt-dlp</span>',
       r.impersonate && '<span class="tag">Connects like a browser</span>',
       r.wins > 1 && `<span class="tag">Worked ${r.wins} times in a row</span>`,
+      r.media_hosts?.length && `<span class="tag" title="${esc(r.media_hosts.join(', '))}">Videos come from ${esc(r.media_hosts[0])}</span>`,
     ].filter(Boolean).join('');
     return `<li class="site"><div class="grow"><div class="name">${esc(r.site)}</div>
       <div class="how">${esc(ROUTES[r.route] || 'Nothing that worked yet')} · ${ago(r.updated_at)}</div>

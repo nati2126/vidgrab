@@ -109,3 +109,6 @@ class MediaCandidate:
     # Reported by the page's player (or a playlist it built in memory) rather
     # than recognised from the network.
     from_player: bool = False
+    # Length in seconds, when known: from the playlist itself, or from the
+    # <video> element playing it.
+    duration: float | None = None

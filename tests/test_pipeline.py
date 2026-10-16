@@ -305,3 +305,11 @@ async def test_unreachable_site_fails_fast_and_says_so(settings):
     with pytest.raises(VidgrabError, match="Couldn't open the page"):
         await run(settings, "http://127.0.0.1:9/watch/1")  # nothing listens on port 9
     assert time.monotonic() - t < 30  # not 45 s of loading plus 45 s of waiting
+
+
+async def test_the_film_not_the_bigger_promo_beside_it(settings, media_server):
+    # Both files are sniffed; the promo is several times bigger. The page's
+    # main player is 30 s long, the promo 3 s: the film is what's downloaded.
+    result = await run(settings, f"{media_server}/feature_and_promo.html")
+    assert result.method == "browser-file"
+    assert float(probe(result.files[0])["format"]["duration"]) == pytest.approx(30, abs=1)

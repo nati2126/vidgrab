@@ -11,6 +11,10 @@ site uses this to skip steps that are known not to work:
 * yt-dlp needed browser impersonation        -> impersonate from the start;
 * yt-dlp only worked signed in                -> use the session first.
 
+It also keeps the last few servers the video itself came from (the CDN's
+domain, not the page's): next time, a stream from one of those ranks above
+the page's other media (ads, previews), which come from elsewhere.
+
 Memory only reorders. If the remembered route fails, the job still runs the
 remaining steps, and the site is forgotten so the next job starts fresh.
 yt-dlp is re-tried on a remembered site once a week, as updates add sites.
@@ -20,27 +24,19 @@ from __future__ import annotations
 
 import time
 from dataclasses import asdict, dataclass, field
-from urllib.parse import urlsplit
 
+from .media import site_key
 from .store import JobStore
+
+__all__ = ["SiteMemory", "SiteRecord", "Trace", "route_of", "site_key"]
 
 # Methods (PipelineResult.method) grouped into the routes worth remembering.
 YTDLP_ROUTES = {"ytdlp", "ytdlp-signed-in"}
 BROWSER_ROUTES = {"browser", "bytes", "capture"}
 YTDLP_RECHECK_SECONDS = 7 * 24 * 3600
 FAILURES_BEFORE_SKIPPING = 2
+MEDIA_HOSTS_KEPT = 5
 
-_SECOND_LEVEL = {"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or", "go"}
-
-
-def site_key(url: str) -> str:
-    """example.com for https://www.example.com/watch/1 and https://m.example.co.uk/..."""
-    host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    labels = host.split(".")
-    if len(labels) <= 2 or host.replace(".", "").isdigit():
-        return host
-    keep = 3 if len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL else 2
-    return ".".join(labels[-keep:])
 
 
 def route_of(method: str) -> str | None:
@@ -64,6 +60,7 @@ class Trace:
     ytdlp_failed: bool = False
     impersonated: bool = False
     used_memory: str | None = None  # the remembered route this job acted on
+    media_url: str | None = None  # where the downloaded video itself came from
 
 
 @dataclass
@@ -74,6 +71,8 @@ class SiteRecord:
     impersonate: bool = False
     ytdlp_failures: int = 0  # in a row
     ytdlp_tried_at: float = 0.0
+    # Domains the site's videos came from, most recent first.
+    media_hosts: list[str] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
 
     def skip_ytdlp(self, now: float | None = None) -> bool:
@@ -114,13 +113,20 @@ class SiteMemory:
         if route is not None:
             rec.wins = rec.wins + 1 if route == rec.route else 1
             rec.route = route
+        if trace.media_url and (host := site_key(trace.media_url)) and host != rec.site:
+            rec.media_hosts = [host, *(h for h in rec.media_hosts if h != host)][:MEDIA_HOSTS_KEPT]
         rec.updated_at = now
         self.store.save_site(rec.site, rec.to_dict())
         return rec
 
     def unlearn(self, url: str) -> None:
-        """The remembered route didn't work this time: start from scratch next time."""
-        self.store.delete_site(site_key(url))
+        """The remembered route didn't work this time: start from scratch next
+        time. (Where the videos come from is still worth knowing.)"""
+        rec = self.recall(url)
+        if rec.media_hosts:
+            self.store.save_site(rec.site, SiteRecord(rec.site, media_hosts=rec.media_hosts).to_dict())
+        else:
+            self.store.delete_site(rec.site)
 
     def forget(self, site: str) -> bool:
         return self.store.delete_site(site)

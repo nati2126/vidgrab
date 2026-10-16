@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import adfilter
-from .media import classify, inspect_manifest, rank, replay_headers
+from .media import RankHints, classify, inspect_manifest, rank, replay_headers
 from .models import MediaCandidate, MediaKind
 
 log = logging.getLogger("vidgrab.capture")
@@ -79,9 +79,11 @@ def build(page_url: str, title: str | None, user_agent: str | None, media: list[
                    duration, buffered, drm)
 
 
-def inspect(capture: Capture, cookiefile: Path, timeout: float = 15) -> list[MediaCandidate]:
+def inspect(capture: Capture, cookiefile: Path, timeout: float = 15,
+            hints: RankHints | None = None) -> list[MediaCandidate]:
     """Fetch each manifest with the tab's headers and cookies, mark master /
-    DRM / live, drop segments that playlists list, and rank. Blocking."""
+    DRM / live / length, drop segments that playlists list, and rank (with
+    `hints`: the tab's player length, the site's usual servers). Blocking."""
     jar = http.cookiejar.MozillaCookieJar(str(cookiefile))
     try:
         jar.load(ignore_discard=True, ignore_expires=True)
@@ -103,8 +105,9 @@ def inspect(capture: Capture, cookiefile: Path, timeout: float = 15) -> list[Med
             continue
         info = inspect_manifest(cand.kind, body, cand.url)
         cand.is_master, cand.drm, cand.live = info.is_master, info.drm, info.live
+        cand.duration = cand.duration or info.duration
         segments.update(info.segments)
-    return rank(capture.candidates, segments)
+    return rank(capture.candidates, segments, hints)
 
 
 def http_getter(cookiefile: Path, base_headers: dict[str, str], timeout: float = 60):

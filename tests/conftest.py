@@ -161,6 +161,14 @@ def media_server(tmp_path_factory) -> str:
     (root / "hls").mkdir()
     _ffmpeg("-i", str(root / "clip.mp4"), "-c", "copy", "-f", "hls", "-hls_time", "1",
             "-hls_playlist_type", "vod", str(root / "hls" / "index.m3u8"))
+    # A 30 s feature, small, and a 3 s promo, much bigger: size alone would
+    # pick the promo. (Length says which one the page is about.)
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x120:rate=5", "-f", "lavfi", "-i", "sine",
+            "-t", "30", "-c:v", "libx264", "-crf", "40", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "16k",
+            "-shortest", str(root / "feature.mp4"))
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-f", "lavfi", "-i", "sine",
+            "-t", "3", "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-shortest", str(root / "promo.mp4"))
     _ffmpeg(
         "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25", "-t", "3",
         "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "300k",
