@@ -240,6 +240,8 @@
   .stats .msg { color: var(--text-2); min-width: 0; }
   .stats .nums { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .note { margin-top: 8px; font-size: 13px; color: var(--text-2); }
+  .note.warn { display: flex; gap: 6px; align-items: flex-start; color: var(--warn); }
+  .note.warn .i { width: 14px; height: 14px; margin-top: 3px; }
   .fileline { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12.5px; color: var(--text-2); min-width: 0; }
   .fileline .i { width: 14px; height: 14px; color: var(--text-3); }
   .fileline .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -755,7 +757,7 @@ function toast(msg, tone = 'bad') {
 const announce = (msg) => { $('#announce').textContent = ''; setTimeout(() => { $('#announce').textContent = msg; }, 50); };
 
 // ---------- job cards ----------
-const sig = (j) => [j.status, j.title, (j.files || []).join('|'), j.hint, j.error, j.method, j.thumbnail, j.duration, j.missing,
+const sig = (j) => [j.status, j.title, (j.files || []).join('|'), j.hint, j.error, j.warning, j.method, j.thumbnail, j.duration, j.missing,
   ACTIVE.has(j.status) ? '' : j.message, j.options?.quality, j.total_bytes && !ACTIVE.has(j.status) ? j.total_bytes : ''].join('\u0001');
 const AUDIO_EXT = /\.(mp3|m4a|aac|opus|ogg|oga|flac|wav|weba)$/i;
 const ago = (t) => {
@@ -816,6 +818,7 @@ function cardInner(j) {
     detail = `<div class="bar" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>
       <div class="stats"><span class="msg"></span><span class="nums"></span></div>`;
   } else if (done) {
+    if (j.warning) detail += `<p class="note warn">${ic('alert')}${esc(j.warning)}</p>`;
     if (j.method === 'already downloaded') detail += `<p class="note">Already in your folder, so nothing was downloaded again.</p>`;
     else if (isList && j.message) detail += `<p class="note">${esc(j.message.replace(/^Playlist: q/, 'Q'))}. They're listed separately.</p>`;
     if (files.length > 1)

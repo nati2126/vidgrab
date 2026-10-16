@@ -8,11 +8,33 @@ from fastapi.testclient import TestClient
 
 from vidgrab.api import create_app
 from vidgrab.errors import DRMProtectedError, JobCancelled, LoginRequiredError, NoMediaFoundError
-from vidgrab.jobs import JobManager
+from vidgrab.jobs import JobManager, normalize_url
 from vidgrab.models import Job, JobOptions, JobStatus
-from vidgrab.jobs import normalize_url
 from vidgrab.pipeline import JobContext, PipelineResult
 from vidgrab.store import JobStore
+
+_CLIP: bytes | None = None
+
+
+def write_clip(path: Path) -> Path:
+    """A real one-second video (finished files are checked with ffprobe)."""
+    global _CLIP
+    if _CLIP is None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        if not shutil.which("ffmpeg"):
+            _CLIP = b"data"  # no ffmpeg: no check either
+        else:
+            with tempfile.TemporaryDirectory() as d:
+                clip = Path(d) / "clip.mp4"
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=5",
+                                "-f", "lavfi", "-i", "sine", "-t", "1", "-pix_fmt", "yuv420p", "-shortest", str(clip)],
+                               check=True)
+                _CLIP = clip.read_bytes()
+    path.write_bytes(_CLIP)
+    return path
 
 
 class FakeBrowser:
@@ -47,8 +69,7 @@ def make_runner(settings, behaviour: dict[str, str]):
         if kind == "boom":
             raise RuntimeError("kaboom")
         if kind == "untitled":
-            out = settings.download_dir / f"{ctx.job.id}.mp4"
-            out.write_bytes(b"data")
+            out = write_clip(settings.download_dir / f"{ctx.job.id}.mp4")
             return PipelineResult([out], "fake", None)
         if kind == "playlist":
             return PipelineResult([], "playlist", "My list", [
@@ -58,8 +79,11 @@ def make_runner(settings, behaviour: dict[str, str]):
         if kind == "login":
             behaviour[ctx.job.url] = "ok"  # signing in fixes it
             raise LoginRequiredError("x", "test")
-        out = settings.download_dir / f"{ctx.job.id}.mp4"
-        out.write_bytes(b"data")
+        if kind == "garbage":
+            out = settings.download_dir / f"{ctx.job.id}.mp4"
+            out.write_bytes(b"<html>Access denied</html>")  # what some servers send instead of the video
+            return PipelineResult([out], "fake", "Title")
+        out = write_clip(settings.download_dir / f"{ctx.job.id}.mp4")
         return PipelineResult([out], "fake", "Title")
 
     return runner
@@ -161,7 +185,7 @@ def test_api_roundtrip(settings):
                 if ev["type"] == "job" and ev["job"]["id"] == job_id:
                     status = ev["job"]["status"]
         r = client.get(f"/api/jobs/{job_id}/files/0")
-        assert r.status_code == 200 and r.content == b"data"
+        assert r.status_code == 200 and r.content == write_clip(settings.data_dir / "same.mp4").read_bytes()
         assert client.get(f"/api/jobs/{job_id}/files/5").status_code == 404
 
         assert client.post("/api/jobs", json={"urls": ["file:///etc/passwd"]}).status_code == 422
@@ -253,3 +277,14 @@ async def test_duplicate_is_skipped_until_download_again(manager: JobManager):
 def test_normalize_url():
     assert normalize_url("https://Example.com/a/") == normalize_url("http://example.com/a#x")
     assert normalize_url("https://e.com/watch?v=1") != normalize_url("https://e.com/watch?v=2")
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffprobe")
+async def test_a_file_that_isnt_a_video_fails_and_is_removed(manager: JobManager):
+    manager.behaviour["https://x/garbage"] = "garbage"
+    job = await wait_terminal(manager, manager.submit("https://x/garbage").id)
+    assert job.status is JobStatus.FAILED and "can't be played" in job.error and "Retry" in job.error
+    assert not list(manager.settings.download_dir.glob(f"{job.id}*"))  # a retry starts clean
+
+    ok = await wait_terminal(manager, manager.submit("https://x/fine").id)
+    assert ok.status is JobStatus.DONE and ok.warning is None and ok.duration and 0.5 < ok.duration < 2

@@ -24,8 +24,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import __version__, engine
 from . import capture as capture_mod
 from .browser import BrowserManager
-from .errors import VidgrabError
 from .config import MAX_JOBS_LIMIT, PREFS, Settings, env_locked, load_prefs, save_prefs
+from .errors import VidgrabError
 from .jobs import JobManager
 from .models import QUALITIES, Job, JobOptions, valid_quality
 from .remux import snapshot
@@ -60,6 +60,48 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+EXTENSION_ORIGINS = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
+
+
+def is_cross_site(method: str, headers) -> bool:
+    """A change requested by some other website through the user's browser.
+
+    Any page can make the browser send a "simple" POST (no CORS preflight) to
+    127.0.0.1; it can't read the answer, but the request still acts: cancel a
+    job, restart vidgrab. Browsers say where a request comes from (Origin,
+    Sec-Fetch-Site), so refuse changes that come from anywhere but vidgrab's
+    own page or the extension. Tools that aren't browsers (the CLI, curl)
+    send neither header and are unaffected."""
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return False
+    origin = headers.get("origin")
+    if origin and origin.startswith(EXTENSION_ORIGINS):
+        return False
+    if headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+        return True
+    if origin:
+        return origin == "null" or urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+    return False
+
+
+class CrossSiteGuard:
+    """Refuses `is_cross_site` requests with 403 before they reach an endpoint."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            from starlette.datastructures import Headers
+
+            if is_cross_site(scope["method"], Headers(scope=scope)):
+                log.warning("Refused a cross-site %s %s", scope["method"], scope["path"])
+                response = JSONResponse({"detail": "Refused: this request came from another website"}, status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 class NewJobs(BaseModel):
@@ -209,6 +251,7 @@ def create_app(
                 manager.store.close()
 
     app = FastAPI(title="vidgrab", version=__version__, lifespan=lifespan, docs_url="/api/docs", redoc_url=None)
+    app.add_middleware(CrossSiteGuard)
 
     if _is_loopback(settings.host):
         # Blocks DNS-rebinding: a malicious site can't reach this API through a

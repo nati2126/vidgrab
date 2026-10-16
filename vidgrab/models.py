@@ -65,6 +65,8 @@ class Job:
     thumbnail: str | None = None
     duration: float | None = None
     error: str | None = None
+    # Finished, but something about the file isn't right (e.g. cut short).
+    warning: str | None = None
     # Machine-readable follow-up the UI can offer, e.g. "login".
     hint: str | None = None
 

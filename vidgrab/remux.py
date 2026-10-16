@@ -172,3 +172,58 @@ async def snapshot(ffmpeg: str, src: Path, dest: Path, width: int = 480) -> Path
             return dest
     tmp.unlink(missing_ok=True)
     return None
+
+
+@dataclass
+class FileCheck:
+    """What a finished file turned out to hold, and what's wrong with it."""
+    duration: float | None
+    has_video: bool
+    has_audio: bool
+    broken: str | None = None  # unplayable: the job fails
+    warning: str | None = None  # playable, but not what was expected
+
+
+def _clock(s: float) -> str:
+    s = round(s)
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+async def check_file(ffmpeg: str, path: Path, *, want_video: bool = True,
+                     expected_duration: float | None = None) -> FileCheck:
+    """Look inside a downloaded file with ffprobe (one quick call that reads
+    the header, not the whole file)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return FileCheck(None, False, False, broken="the file isn't there")
+    if size == 0:
+        return FileCheck(None, False, False, broken="the file is empty")
+    ffprobe = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
+    proc = await asyncio.create_subprocess_exec(
+        str(ffprobe), "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **_NO_WINDOW,
+    )
+    out, err = await proc.communicate()
+    try:
+        data = json.loads(out or b"{}")
+    except ValueError:
+        data = {}
+    types = {s.get("codec_type") for s in data.get("streams", [])}
+    try:
+        duration = float(data["format"]["duration"])
+    except (KeyError, ValueError, TypeError):
+        duration = None
+    check = FileCheck(duration, "video" in types, "audio" in types)
+    if proc.returncode != 0 and not types:
+        reason = (err or b"").decode(errors="replace").strip().splitlines()
+        check.broken = "it isn't a video or audio file ffmpeg can read" + (f" ({reason[-1][:160]})" if reason else "")
+    elif not (check.has_video or check.has_audio):
+        check.broken = "it has no video or audio in it"
+    elif want_video and not check.has_video:
+        check.warning = "This file has sound but no picture."
+    elif (expected_duration and duration and expected_duration >= 30
+          and duration < expected_duration * 0.9 and expected_duration - duration > 5):
+        check.warning = (f"Shorter than expected: {_clock(duration)} of {_clock(expected_duration)}. "
+                         "The site may have cut the download short; Download again may get all of it.")
+    return check

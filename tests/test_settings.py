@@ -133,3 +133,22 @@ def test_only_media_files_are_opened(client, settings, monkeypatch):
     bad.write_bytes(b"MZ")
     job = _done_job(client, bad)
     assert client.post(f"/api/jobs/{job.id}/files/0/open").status_code == 404
+
+
+def test_other_websites_cant_make_changes_through_the_browser(client):
+    evil = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+    for method, path in (("POST", "/api/restart"), ("POST", "/api/jobs"), ("PUT", "/api/settings"),
+                         ("POST", "/api/updates/apply"), ("DELETE", "/api/jobs/x")):
+        r = client.request(method, path, headers=evil, json={})
+        assert r.status_code == 403, (method, path)
+    assert client.post("/api/restart", headers={"Sec-Fetch-Site": "same-site"}).status_code == 403  # localhost:3000 etc.
+    assert client.post("/api/restart", headers={"Origin": "null"}).status_code == 403  # sandboxed frame, file://
+    assert client.post("/api/restart", headers={"Origin": "http://localhost:3000"}).status_code == 403
+
+    # vidgrab's own page, the extension, and tools that aren't browsers still work.
+    own = {"Origin": "http://127.0.0.1", "Sec-Fetch-Site": "same-origin"}
+    assert client.post("/api/restart", headers=own).status_code == 409  # reached it (not in tray mode)
+    ext = {"Origin": "chrome-extension://abcdefghijklmnop", "Sec-Fetch-Site": "none"}
+    assert client.post("/api/restart", headers=ext).status_code == 409
+    assert client.post("/api/restart").status_code == 409
+    assert client.get("/api/jobs", headers=evil).status_code == 200  # reading is the browser's job (CORS) to stop

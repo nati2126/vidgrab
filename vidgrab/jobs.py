@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import shutil
 import threading
@@ -19,7 +18,7 @@ from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, LoginRequiredError, VidgrabError
 from .models import Job, JobOptions, JobStatus
 from .pipeline import JobContext, PipelineResult, run_pipeline
-from .remux import media_duration
+from .remux import check_file
 from .sites import SiteMemory
 from .store import JobStore
 
@@ -141,6 +140,7 @@ class JobManager:
             eta=None,
             method=None,
             hint=None,
+            warning=None,
             files=[],
         )
         self._queue.put_nowait(job_id)
@@ -265,6 +265,33 @@ class JobManager:
                 except Exception:
                     log.exception("Job listener failed")
 
+    async def _check_files(self, job: Job, files: list[Path]) -> dict[str, Any]:
+        """Look inside each finished file: {"broken": why} when one can't be
+        played, else what was learned ("duration", and a "warning")."""
+        if not self.settings.ffmpeg or not files:
+            return {}
+        found: dict[str, Any] = {}
+        warnings = []
+        for f in files:
+            try:
+                c = await check_file(self.settings.ffmpeg, f, want_video=job.options.quality != "audio",
+                                     expected_duration=job.duration if len(files) == 1 else None)
+            except Exception:
+                log.exception("Couldn't check %s", f)
+                continue
+            if c.broken:
+                log.warning("Job %s: %s is broken: %s", job.id, f, c.broken)
+                return {"broken": c.broken if len(files) == 1 else f"{f.name}: {c.broken}"}
+            if c.warning:
+                warnings.append(c.warning if len(files) == 1 else f"{f.name}: {c.warning}")
+            if c.duration and "duration" not in found:
+                found["duration"] = c.duration
+        if job.duration:
+            found.pop("duration", None)  # the site's figure is already shown
+        if warnings:
+            found["warning"] = " ".join(warnings)
+        return found
+
     def _previous_download(self, job: Job) -> Job | None:
         """A finished job for the same URL and quality whose files still exist."""
         key = normalize_url(job.url)
@@ -354,11 +381,17 @@ class JobManager:
                 if result.entries:
                     self._expand_playlist(job, result)
                     continue
-                extra = {}
-                if job.duration is None and result.files and self.settings.ffmpeg:
-                    with contextlib.suppress(Exception):
-                        if d := await media_duration(self.settings.ffmpeg, Path(result.files[0])):
-                            extra["duration"] = d
+                extra = await self._check_files(job, [Path(f) for f in result.files])
+                if broken := extra.pop("broken", None):
+                    # Useless as it is, and left in place it would make a retry
+                    # think the video is already downloaded.
+                    for f in result.files:
+                        Path(f).unlink(missing_ok=True)
+                    self._finish(job, status=JobStatus.FAILED, message="Failed", method=result.method,
+                                 title=result.title or job.title,
+                                 error=f"Downloaded, but the file can't be played: {broken}. "
+                                       "Retry to download it again.")
+                    continue
                 self._finish(
                     job,
                     status=JobStatus.DONE,
