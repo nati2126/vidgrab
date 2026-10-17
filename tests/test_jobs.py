@@ -62,6 +62,9 @@ def make_runner(settings, behaviour: dict[str, str]):
                 if ctx.cancel.is_set():
                     raise JobCancelled()
                 await asyncio.sleep(0.01)
+        if kind == "until_cancelled":
+            if await asyncio.to_thread(ctx.cancel.wait, 10):
+                raise JobCancelled()
         if kind == "drm":
             raise DRMProtectedError("test")
         if kind == "none":

@@ -69,6 +69,8 @@ class Job:
     warning: str | None = None
     # Machine-readable follow-up the UI can offer, e.g. "login".
     hint: str | None = None
+    # The playlist job this one came from.
+    parent: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

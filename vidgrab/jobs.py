@@ -102,8 +102,9 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 
-    def submit(self, url: str, options: JobOptions | None = None, capture: Capture | None = None) -> Job:
-        job = Job(url=url.strip(), options=options or JobOptions())
+    def submit(self, url: str, options: JobOptions | None = None, capture: Capture | None = None,
+               parent: str | None = None) -> Job:
+        job = Job(url=url.strip(), options=options or JobOptions(), parent=parent)
         if capture:
             self._captures[job.id] = capture
             job.title = capture.title
@@ -311,7 +312,7 @@ class JobManager:
         own = normalize_url(job.url)
         entries = [e for e in result.entries if normalize_url(e["url"]) != own]  # never re-queue the parent
         for entry in entries:
-            child = self.submit(entry["url"], opts)
+            child = self.submit(entry["url"], opts, parent=job.id)
             if entry.get("title"):
                 self._update(child.id, title=entry["title"])
         n = len(entries)

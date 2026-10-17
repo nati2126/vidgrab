@@ -1535,7 +1535,7 @@ function renderTelegram(t) {
       <span class="tg-code">${esc(t.code)}</span></div>${off}</div>${err}`;
     tgTimer = setTimeout(() => setdlg.open && loadTelegram(), 2000);  // until the phone sends the code
   } else {
-    $('#s-tg').innerHTML = `<div class="set-row"><div class="tg-txt"><strong>On.</strong> Links ${esc(t.owner_name)} sends to ${bot} start downloading here, and the bot replies when each one is done.</div>${off}</div>${err}`;
+    $('#s-tg').innerHTML = `<div class="set-row"><div class="tg-txt"><strong>On.</strong> Links ${esc(t.owner_name)} sends to ${bot} start downloading here. The bot shows the progress and tells you when each one is done. Send it <strong>/help</strong> to see how to pick the quality.</div>${off}</div>${err}`;
   }
 }
 const loadTelegram = () => api('GET', '/api/telegram').then(renderTelegram).catch(() => {});
