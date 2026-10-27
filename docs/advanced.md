@@ -1,0 +1,221 @@
+# vidgrab: advanced guide
+
+The [README](../README.md) covers everyday use. This page has the details.
+
+## Sites that need a login
+
+vidgrab uses its own Chrome profile. Sign in there once and the session is reused:
+
+```powershell
+uv run vidgrab login https://example.com/login   # stop `serve` first; close the window when done
+```
+
+yt-dlp can also read cookies from Firefox: `set VIDGRAB_COOKIES_FROM_BROWSER=firefox`.
+On Windows, Chrome's own cookie store can't be read while Chrome is open
+(app-bound encryption), which is why `login` exists.
+
+## Debugging a site
+
+`uv run vidgrab -v get URL --headed` shows the browser and logs every
+sniffed request. Full logs: `%LOCALAPPDATA%\vidgrab\logs\vidgrab.log`.
+
+## Building the installer
+
+`winget install JRSoftware.InnoSetup`, then
+`powershell -ExecutionPolicy Bypass -File installer\build.ps1`. Pushing a
+`v*` tag builds it on GitHub and publishes a release.
+
+## Configuration
+
+Most people only need **Settings** in the app. Those are saved in
+`%LOCALAPPDATA%\vidgrab\settings.json`. Environment variables (all
+optional) win over Settings, and Settings shows which ones are set:
+
+| Variable | Default | |
+|---|---|---|
+| `VIDGRAB_DOWNLOAD_DIR` | `~\Videos\vidgrab` | Where files go |
+| `VIDGRAB_DATA_DIR` | `%LOCALAPPDATA%\vidgrab` | Job DB, browser profile, temp, logs |
+| `VIDGRAB_PORT` / `VIDGRAB_HOST` | `8765` / `127.0.0.1` | |
+| `VIDGRAB_MAX_JOBS` | `3` | Concurrent downloads |
+| `VIDGRAB_CONNECTIONS` | `8` | Most connections per download (HLS/DASH fragments, or byte ranges of one file; adapts below this) |
+| `VIDGRAB_BROWSER_TIMEOUT` | `45` | Seconds to wait for a page's player to request media |
+| `VIDGRAB_CAPTURE_TIMEOUT` | `10800` | Upper limit for one MSE capture |
+| `VIDGRAB_CAPTURE_RATE` | `4` | Playback speed during capture (players may clamp it) |
+| `VIDGRAB_BROWSER_CHANNEL` | `chrome` if installed | `chrome`, `msedge`, or `chromium` |
+| `VIDGRAB_HEADLESS` | `true` | |
+| `VIDGRAB_COOKIES_FROM_BROWSER` | – | Passed to yt-dlp, e.g. `firefox` |
+| `VIDGRAB_FFMPEG` | from `PATH` | |
+| `VIDGRAB_EMBED` | `true` | Embed thumbnail, chapters, metadata and subtitles |
+| `VIDGRAB_SUB_LANGS` | `en.*,-live_chat` | yt-dlp subtitle languages; `none` to skip subtitles |
+| `VIDGRAB_MAX_PLAYLIST` | `500` | Most videos one pasted playlist/channel turns into |
+| `VIDGRAB_CHECK_UPDATES` | `true` | Daily check for new yt-dlp versions (notify only) |
+| `VIDGRAB_ADBLOCK` | `true` | Block ads in vidgrab's browser with EasyList (refreshed weekly) |
+| `VIDGRAB_API_TOKEN` | – | Required if you bind to a non-loopback host |
+
+## Security
+
+* Listens on `127.0.0.1` only by default. Requests with any other `Host`
+  header are rejected (stops DNS-rebinding attacks from websites you visit),
+  WebSocket connections from foreign origins are refused, and the JSON-only
+  API can't be hit by cross-site form posts.
+* If you expose it on your LAN (`--host 0.0.0.0`), set `VIDGRAB_API_TOKEN` and
+  open the UI as `http://<pc>:8765/?token=...`.
+* Page cookies handed to yt-dlp are written to the job's temp dir and deleted
+  right after use.
+
+## How it works
+
+```
+vidgrab/
+  pipeline.py   stage order and fallbacks
+  engine.py     yt-dlp wrapper (formats, retries, progress, cancel)
+  fastdl.py     multi-connection downloads of single HTTP files (byte ranges)
+  browser.py    Playwright: network sniffing, MSE capture, DRM detection, login
+  media.py      URL classification, manifest inspection, ranking (pure, unit-tested)
+  remux.py      ffmpeg: joins captured renditions, muxes tracks
+  jobs.py       queue, workers, cancel, live events
+  store.py      SQLite persistence (interrupted jobs resume on restart)
+  api.py        FastAPI REST + WebSocket + security middleware
+  tray.py       system-tray app, notifications, start with Windows
+  desktop.py    app window, Desktop/Start menu shortcuts, folder picker, play
+  icon.py       the app icon, drawn at any size (tray, .ico, web, extension)
+  components.py fetches ffmpeg when the PC has none (`vidgrab setup`)
+installer/      the Windows installer (Inno Setup): vidgrab.iss, setup.cmd, build.ps1
+  capture.py    turns what the browser extension saw into download candidates
+  follow.py     follow the bytes: match played data to responses, plan and fetch the pieces
+  sites.py      per-site memory of what worked
+  adfilter.py   EasyList ad blocking (adblock-rust) for the browser and extension captures
+extension/      the "Send to vidgrab" Chrome/Edge extension (Manifest V3): background.js
+                (network view, sending), page_hooks.js (in the page: playlists, players,
+                follow the bytes), relay.js (page -> extension)
+  static/       web UI
+```
+
+**Sniffing.** Every frame gets an init script before page code runs. Responses
+are classified: HLS/DASH manifests are read to tell master playlists from
+variants and to spot DRM key systems; whole files are kept, while individual
+segments, ad-network requests and preview clips are dropped or ranked down.
+The player is nudged (muted `play()`, common play-button selectors, a click on
+the largest video or iframe). The best candidates go to yt-dlp along with
+the page's headers (Referer, Origin, UA, custom `X-*` tokens) and cookies.
+
+**Speed.** Servers often cap each connection, so a plain file (a progressive
+MP4, YouTube's separate video and audio files, a sniffed CDN file) is split
+into byte ranges fetched over several connections, through yt-dlp's own
+fragment downloader (same retries, resume and progress as HLS). How many
+adapts to the server. It starts at two and doubles while that makes the download
+faster, up to `VIDGRAB_CONNECTIONS`. If more connections bring nothing (the
+server caps each client, not each connection), it goes back to what helped.
+If the server answers "too many" (429/503/403), it halves the count and stays
+there. Servers without range support get one connection, as before. Picking a quality
+with **Choose quality…** and then downloading reuses that lookup instead of
+extracting the page twice. Files are assembled on the download folder's drive,
+so a finished file is renamed into place rather than copied across drives. For
+pages yt-dlp has no extractor for, Chrome starts while yt-dlp is still trying,
+launches once (its UA is remembered), and closes after 10 idle minutes.
+
+**Follow the bytes.** While a `blob:` player plays, vidgrab records both what
+the page downloaded and every chunk the player appended, and matches them byte
+for byte. Ads and previews never match. Pieces disguised as images (a fake
+header in front of the media) are found anyway, with the number of bytes to
+strip. Once each track's source is clear (numbered pieces like `seg-7.jpg`,
+`seg-8.jpg`, or byte ranges of one URL), recording stops and the rest is fetched
+in parallel with the page's cookies. Each piece the player already played must
+match byte for byte, and the result must be as long as the video. Otherwise
+vidgrab falls back to recording in real time. This needs the player to declare
+the video's length, so live streams are always recorded.
+
+Players that run their MediaSource in a background worker (possible since
+Chrome 108) are covered too. vidgrab hooks every worker a page starts. Since a
+worker's own network requests don't show up in the page's network events, it
+also keeps the worker's responses as evidence.
+
+A headless player starts on a low rendition, so before downloading vidgrab
+looks for a better one: when the piece URLs carry the rendition (`/720p/`,
+`_1280x720_`), it tries the higher ones (up to the job's quality setting). It
+switches only when the new stream's own header confirms that height, and the
+current stream's header matches the current URL, so a number that merely
+looks like a height (a video ID, say) is never touched.
+
+The browser page loads once: it records the player from the start while it
+looks for manifests, and if there are none it carries on capturing instead of
+reloading. Service workers are blocked in vidgrab's browser, because a worker
+answering the page's requests would hide them from the sniffer.
+
+**Per-site memory.** After each job, vidgrab remembers per site (example.com)
+which method worked, whether yt-dlp failed, and whether yt-dlp needed to
+connect like a browser. Once yt-dlp has failed twice on a site that the browser
+handles, later jobs go straight to the browser (straight to following the bytes
+if that's what worked). yt-dlp is tried again weekly. Memory only reorders. If a
+remembered method fails, the remaining steps still run and the site is
+forgotten. **Sites** in the web UI shows what's remembered, and forgets a site
+(`GET`/`DELETE /api/sites`).
+
+**Ad blocking.** Every request vidgrab's browser makes is checked against
+EasyList, the list uBlock Origin and Adblock Plus use, through Brave's
+adblock-rust engine (about 3 µs a check). Ad requests are refused, so pages
+load faster and an ad's video can't be mistaken for the real one. Media the
+browser extension reports from ad networks is dropped too. The list (about
+2 MB) is downloaded on first use and refreshed weekly from easylist.to.
+Without it, a short built-in list of ad hosts applies. Set
+`VIDGRAB_ADBLOCK=false` to turn it off.
+
+**Embedded players.** Many sites don't host their video; they embed a player
+from another site. When yt-dlp has no extractor for the page itself, the
+browser lists the page's embedded players (iframes, including ones added by
+script, lazy ones and nested ones, plus click-to-load placeholders such as
+`<lite-youtube>` or a YouTube thumbnail standing in for the player). Any whose
+host yt-dlp has an extractor for is downloaded with that extractor, with the
+page as Referer, since many embed hosts only play on the page they're
+embedded in. If nothing is playing after a few seconds but such a player is
+there, vidgrab stops waiting and uses it.
+
+**Asking the page.** Not everything crosses the network in a recognisable
+form, so the page is also asked directly:
+
+* *Playlists built in memory.* Some sites assemble the HLS/DASH playlist in
+  JavaScript and hand the player a `blob:` or `data:` URL. vidgrab catches the
+  playlist text there, saves it, and downloads from it. A saved playlist may
+  only point at `http(s)` addresses (or other captured playlists). Anything
+  else, such as `file:` references, rejects it, so a page can't make
+  vidgrab read local files.
+* *The player's own word.* hls.js, Shaka and dash.js are caught loading their
+  source (when the page exposes them as globals), and video.js and JW Player
+  are asked for theirs. That finds playlists whose URL and content type give
+  nothing away, and those sources rank above guesses from the network. During
+  capture, the same players are asked to switch to their best rendition.
+
+**Capture.** `SourceBuffer.prototype.appendBuffer` is wrapped, and every byte
+the player appends is streamed to disk per track. A new init segment (adaptive
+bitrate quality switch) starts a new part. On muxing, parts are scaled to the
+largest rendition, re-encoded and concatenated, so the file plays cleanly.
+A single part is stream-copied with no quality loss.
+
+## Tests
+
+```powershell
+uv run pytest -m "not browser"   # unit + API, ~2s
+uv run pytest                    # + end-to-end with real Chrome against a local test site, a few minutes
+```
+
+The end-to-end suite serves pages whose video URL is built at runtime, an HLS
+manifest fetched only by script, a `blob:` MediaSource player, one with a
+mid-stream quality switch, and a ClearKey EME page that must be refused.
+
+## Known limits
+
+* **"Best" can be AV1/VP9 in an .mkv** when that's the site's best stream.
+  Modern players (VLC, mpv, recent Windows) handle it; some old TVs/phones don't.
+* **Live streams found by the browser are skipped.** On a normal video page
+  they're nearly always live-cam ad widgets. Pages yt-dlp supports directly
+  (e.g. Twitch, YouTube Live) still record live.
+* **MSE capture** runs at playback speed (×`CAPTURE_RATE`). Seeking players
+  or ones that rewrite their buffer may produce gaps. Live streams record
+  until cancelled or the timeout.
+* Sites with aggressive bot detection (some Cloudflare setups) may still
+  block headless Chrome. Try `--headed`, or `login` once in the profile.
+* Keep yt-dlp current. vidgrab checks once a day (one small request to
+  GitHub) and shows a banner when a new version is out. **Update** records it
+  in `uv.lock`; it installs on the next start, or right away with **Restart
+  now** in tray mode. Nothing installs without your click. Turn the check off
+  in Settings (or `VIDGRAB_CHECK_UPDATES=false`); **Check now** is there too.
