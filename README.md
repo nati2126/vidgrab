@@ -358,7 +358,9 @@ Bug reports for sites that don't work are very welcome; see
 
 ## License
 
-[MIT](LICENSE). vidgrab builds on [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+[AGPL-3.0](LICENSE) or later. You can use, change and share vidgrab freely;
+if you share a changed version, or run one as a service for other people,
+you must publish your changes under the same license. vidgrab builds on [yt-dlp](https://github.com/yt-dlp/yt-dlp)
 (Unlicense), [Playwright](https://playwright.dev) (Apache 2.0),
 [adblock-rust](https://github.com/brave/adblock-rust) (MPL 2.0) with
 [EasyList](https://easylist.to) (downloaded when vidgrab runs; GPLv3 /
