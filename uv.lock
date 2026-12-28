@@ -1434,6 +1434,7 @@ dependencies = [
     { name = "adblock" },
     { name = "deno" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "pillow" },
     { name = "playwright" },
     { name = "pystray" },
@@ -1443,7 +1444,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
@@ -1453,6 +1453,7 @@ requires-dist = [
     { name = "adblock", specifier = ">=0.6" },
     { name = "deno", specifier = ">=2" },
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "pillow", specifier = ">=10" },
     { name = "playwright", specifier = ">=1.48" },
     { name = "pystray", specifier = ">=0.19" },
@@ -1462,7 +1463,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.27" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
 ]
