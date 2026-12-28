@@ -573,8 +573,12 @@ def create_app(
 
     @app.websocket("/api/events")
     async def events(ws: WebSocket):
+        # Browsers don't apply the same-origin policy to WebSockets, so any page
+        # could read the feed. Only vidgrab's own page may; "null" (a sandboxed
+        # frame, on any site) isn't it. Tools that aren't browsers send no Origin.
         origin = ws.headers.get("origin")
-        if origin and _is_loopback(settings.host) and not _is_loopback(urlsplit(origin).hostname or ""):
+        if origin is not None and urlsplit(origin).netloc.lower() != ws.headers.get("host", "").lower():
+            log.warning("Refused the event feed to another website")
             await ws.close(code=1008)
             return
         if settings.api_token and not secrets.compare_digest(ws.query_params.get("token", ""), settings.api_token):

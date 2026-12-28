@@ -13,10 +13,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 import yt_dlp
+from yt_dlp.networking.exceptions import RequestError
 from yt_dlp.networking.impersonate import ImpersonateTarget
-from yt_dlp.utils import DownloadError, ReExtractInfo, UnsupportedError, match_filter_func
+from yt_dlp.utils import DownloadError, ReExtractInfo, UnsupportedError, match_filter_func, sanitize_url
 
 from . import fastdl
 from .config import Settings
@@ -298,8 +301,27 @@ def _same_page_key(url: str) -> str:
     return url.split("#", 1)[0].rstrip("/").lower()
 
 
+# yt-dlp param: the file: URLs a job may open (playlists vidgrab saved itself).
+OWN_FILES_PARAM = "_vidgrab_own_files"
+
+
+def _own_playlists(url: str) -> frozenset[str]:
+    """The saved playlist `url` and the ones saved with it (a master playlist
+    refers to its variants), as unquoted file: URLs."""
+    folder = Path(url2pathname(urlsplit(url).path)).parent
+    return frozenset(unquote(p.as_uri()) for p in folder.glob("playlist*") if p.suffix in (".m3u8", ".mpd"))
+
+
 class _YoutubeDL(yt_dlp.YoutubeDL):
-    """Sends plain HTTP(S) files through the multi-connection downloader."""
+    """Sends plain HTTP(S) files through the multi-connection downloader, and
+    opens no local files but vidgrab's own saved playlists: a playlist fetched
+    from the web may list file: addresses, including network shares."""
+
+    def urlopen(self, req):
+        url = sanitize_url(req if isinstance(req, str) else getattr(req, "url", None) or req.get_full_url())
+        if urlsplit(url).scheme == "file" and unquote(url) not in self.params.get(OWN_FILES_PARAM, ()):
+            raise RequestError("refused: the page's playlist points at a local file")
+        return super().urlopen(req)
 
     def dl(self, name, info, subtitle=False, test=False):
         if subtitle or test or name == "-" or not fastdl.suitable(info, self.params):
@@ -397,7 +419,9 @@ def download(
             if url.startswith("file:"):
                 # A playlist the page built in memory, saved by vidgrab (references
                 # checked to be http(s) only; see media.localize_manifest).
+                # What those lead to is checked in _YoutubeDL.urlopen.
                 opts["enable_file_urls"] = True
+                opts[OWN_FILES_PARAM] = _own_playlists(url)
             info = _run(url, opts, cancel, download=True, info=probed)
             break
         except YtdlpFailed as e:

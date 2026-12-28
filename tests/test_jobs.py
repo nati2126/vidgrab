@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from vidgrab.api import create_app
@@ -207,9 +208,13 @@ def test_api_rejects_foreign_hosts_and_origins(settings):
     with TestClient(app, base_url="http://127.0.0.1") as client:
         # DNS rebinding: attacker.com resolving to 127.0.0.1
         assert client.get("/api/jobs", headers={"host": "attacker.com"}).status_code == 400
-        with pytest.raises(Exception):
-            with client.websocket_connect("ws://127.0.0.1/api/events", headers={"origin": "https://attacker.com"}) as ws:
-                ws.receive_json()
+        # "null" is what a sandboxed frame sends, on any website.
+        for origin in ("https://attacker.com", "null", "", "file://", "http://127.0.0.1:9999"):
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("ws://127.0.0.1/api/events", headers={"origin": origin}) as ws:
+                    ws.receive_json()
+        with client.websocket_connect("ws://127.0.0.1/api/events", headers={"origin": "http://127.0.0.1"}) as ws:
+            assert ws.receive_json()["type"] == "snapshot"
     store.close()
 
 

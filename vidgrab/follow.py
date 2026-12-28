@@ -281,6 +281,8 @@ def plans_from_evidence(played: list[dict], *, duration: float | None = None,
             tracks.setdefault(a.track, []).append(a)
             if not e.get("url"):
                 continue
+            if not str(e["url"]).lower().startswith(("http://", "https://")):
+                return None  # a page mustn't point the download at local files
             key = (e["url"], e.get("rangeStart"), e.get("bodyLength"))
             body = bodies.get(key)
             if body is None:

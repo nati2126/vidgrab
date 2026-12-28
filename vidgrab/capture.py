@@ -121,6 +121,9 @@ def http_getter(cookiefile: Path, base_headers: dict[str, str], timeout: float =
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
     def fetch(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+        # The addresses come from the page, and urllib would also open file: ones.
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("not an http(s) URL")
         req = urllib.request.Request(url, headers={**base_headers, **headers})
         try:
             with opener.open(req, timeout=timeout) as r:
