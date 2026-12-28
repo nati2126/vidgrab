@@ -21,7 +21,7 @@ from yt_dlp.networking.exceptions import RequestError
 from yt_dlp.networking.impersonate import ImpersonateTarget
 from yt_dlp.utils import DownloadError, ReExtractInfo, UnsupportedError, match_filter_func, sanitize_url
 
-from . import fastdl
+from . import fastdl, streamdl
 from .config import Settings
 from .errors import DRMProtectedError, JobCancelled, VidgrabError
 from .media import safe_filename
@@ -54,6 +54,8 @@ class DownloadResult:
     entries: list[dict[str, Any]] = field(default_factory=list)
     # yt-dlp had to connect like a browser (bot protection).
     impersonated: bool = False
+    # The file plays but isn't whole (e.g. pieces the server never gave).
+    warning: str | None = None
 
 
 @functools.cache
@@ -168,6 +170,7 @@ def build_options(
     allow_live: bool = True,
     subtitles: bool = True,
     impersonate: bool = False,
+    stream: streamdl.StreamState | None = None,
 ) -> dict[str, Any]:
     described = False
 
@@ -227,6 +230,8 @@ def build_options(
         "retry_sleep_functions": {"http": lambda n: min(30, 2**n), "fragment": lambda n: min(30, 2**n)},
         "concurrent_fragment_downloads": settings.connections,
         fastdl.CANCEL_PARAM: cancel,
+        streamdl.CONNECTIONS_PARAM: settings.stream_connections,
+        streamdl.STATE_PARAM: stream or streamdl.StreamState(),
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
     })
@@ -324,9 +329,14 @@ class _YoutubeDL(yt_dlp.YoutubeDL):
         return super().urlopen(req)
 
     def dl(self, name, info, subtitle=False, test=False):
-        if subtitle or test or name == "-" or not fastdl.suitable(info, self.params):
+        if subtitle or test or name == "-":
             return super().dl(name, info, subtitle, test)
-        fd = fastdl.ParallelHttpFD(self, self.params)
+        if fastdl.suitable(info, self.params):
+            fd = fastdl.ParallelHttpFD(self, self.params)
+        elif cls := streamdl.downloader_for(info, self.params):
+            fd = cls(self, self.params)
+        else:
+            return super().dl(name, info, subtitle, test)
         for hook in self._progress_hooks:
             fd.add_progress_hook(hook)
         new_info = self._copy_infodict(info)
@@ -372,7 +382,7 @@ def _run(
                         raise
                     log.info("Looked-up info for %s didn't work (%s); extracting again", url, e)
             return ydl.extract_info(url, download=download) or {}
-    except JobCancelled:
+    except (JobCancelled, streamdl.StreamIncomplete):
         raise
     except DownloadError as e:
         if cancel.is_set():
@@ -413,9 +423,10 @@ def download(
     )
     flags = {"subtitles": True, "impersonate": impersonate and impersonation_available()}
     probed = _recall_probe(url) if headers is None and cookiefile is None else None
-    while True:  # at most three attempts: each fallback is used once
+    stream = streamdl.StreamState()
+    while True:  # each fallback is used once
         try:
-            opts = build_options(settings, **flags, **kw)
+            opts = build_options(settings, stream=stream, **flags, **kw)
             if url.startswith("file:"):
                 # A playlist the page built in memory, saved by vidgrab (references
                 # checked to be http(s) only; see media.localize_manifest).
@@ -424,6 +435,15 @@ def download(
                 opts[OWN_FILES_PARAM] = _own_playlists(url)
             info = _run(url, opts, cancel, download=True, info=probed)
             break
+        except streamdl.StreamIncomplete as e:
+            if not e.refresh:
+                raise YtdlpFailed(str(e)) from e
+            # The links may have expired: look the stream up again. What's
+            # already downloaded is kept, so only the missing pieces are fetched.
+            log.info("Looking up %s again: %s", url, e)
+            report(message="Some pieces are missing; getting a fresh link for them")
+            probed, stream.refreshed = None, True
+            stream.missing = stream.total = 0
         except YtdlpFailed as e:
             probed = None
             if not flags["impersonate"] and wants_impersonation(str(e)) and impersonation_available():
@@ -442,7 +462,7 @@ def download(
     if files:
         # e.g. a page with several embedded videos: yt-dlp resolved and
         # downloaded them all in this call. Nothing left to queue.
-        return DownloadResult(files, info.get("title"), impersonated=impersonated)
+        return DownloadResult(files, info.get("title"), impersonated=impersonated, warning=stream.warning)
 
     entries = _playlist_entries(info, url)
     if entries is not None:

@@ -66,12 +66,13 @@ class PipelineResult:
     # The stream address the video was downloaded from, when the page's media
     # was used (site memory learns which server serves the site's videos).
     media_url: str | None = None
+    warning: str | None = None  # the file isn't whole
 
     @classmethod
     def from_download(cls, res: engine.DownloadResult, method: str, title: str | None = None) -> PipelineResult:
         if res.entries:
             return cls([], "playlist", res.title or title, res.entries, res.impersonated)
-        return cls(res.files, method, res.title or title, impersonated=res.impersonated)
+        return cls(res.files, method, res.title or title, impersonated=res.impersonated, warning=res.warning)
 
 
 async def _fetch_candidate(ytdlp, cand, **kw) -> engine.DownloadResult:
@@ -127,7 +128,8 @@ async def _from_capture(ctx: JobContext, ytdlp, errors: list[str]) -> PipelineRe
             try:
                 res = await _fetch_candidate(ytdlp, cand, headers=headers, cookiefile=cookiefile, title=cap.title,
                                              allow_live=False)
-                return PipelineResult(res.files, f"extension-{cand.kind.value}", cap.title, media_url=cand.url)
+                return PipelineResult(res.files, f"extension-{cand.kind.value}", cap.title, media_url=cand.url,
+                                      warning=res.warning)
             except engine.LiveStreamSkipped:
                 log.info("Skipped live stream %s", cand.url[:200])
             except (engine.YtdlpUnsupported, engine.YtdlpFailed) as e:
@@ -447,7 +449,8 @@ async def _resolve(ctx: JobContext, mem: SiteRecord | None, trace: Trace) -> Pip
                 try:
                     res = await _fetch_candidate(ytdlp, cand, headers=headers, cookiefile=cookiefile, title=title,
                                                  allow_live=False)
-                    return PipelineResult(res.files, f"browser-{cand.kind.value}", title, media_url=cand.url)
+                    return PipelineResult(res.files, f"browser-{cand.kind.value}", title, media_url=cand.url,
+                                          warning=res.warning)
                 except engine.LiveStreamSkipped:
                     log.info("Skipped live stream %s", cand.url[:200])
                     live_skipped += 1
