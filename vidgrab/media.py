@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+from yt_dlp.utils import parse_m3u8_attributes
+
 from .models import MediaCandidate, MediaKind
 
 HLS_TYPES = {
@@ -157,6 +159,10 @@ def manifest_kind(text: str) -> MediaKind | None:
     return MediaKind.HLS if m[1] else MediaKind.DASH
 
 
+# For rewriting: also the unquoted form, which isn't valid HLS but yt-dlp accepts.
+_HLS_ANY_URI = re.compile(r'\bURI=(?:"([^"]*)"|([^",]*))')
+
+
 def _http(url: str) -> bool:
     return urlsplit(url).scheme in ("http", "https")
 
@@ -187,12 +193,15 @@ def localize_manifest(kind: MediaKind, text: str, base: str, local: dict[str, st
 
             def sub(m: re.Match) -> str:
                 nonlocal bad
-                new = fix(m[1])
+                new = fix((m[1] if m[1] is not None else m[2]).strip())
                 bad = bad or new is None
                 return f'URI="{new}"'
-            out.append(_HLS_URI_ATTR.sub(sub, line))
-            if bad:
+            line = _HLS_ANY_URI.sub(sub, line)
+            # Then read the result as yt-dlp will, in case odd quoting hid a URI.
+            uri = parse_m3u8_attributes(line.partition(":")[2]).get("URI")
+            if bad or (uri is not None and uri not in local.values() and not _http(uri)):
                 return None
+            out.append(line)
         return "\n".join(out) + "\n"
 
     if kind is MediaKind.DASH:
