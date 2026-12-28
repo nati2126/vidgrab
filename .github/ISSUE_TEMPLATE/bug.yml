@@ -22,4 +22,4 @@ body:
     id: versions
     attributes:
       label: Versions
-      placeholder: vidgrab 0.1.0, yt-dlp 2026.08.19, Windows 11
+      placeholder: vidgrab 0.2.0, yt-dlp 2026.08.19, Windows 11

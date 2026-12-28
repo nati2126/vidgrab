@@ -31,4 +31,4 @@ body:
     attributes:
       label: Versions
       description: vidgrab and yt-dlp versions (both in Settings).
-      placeholder: vidgrab 0.1.0, yt-dlp 2026.08.19
+      placeholder: vidgrab 0.2.0, yt-dlp 2026.08.19
