@@ -1,6 +1,6 @@
 [project]
 name = "vidgrab"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted video downloader: yt-dlp first, then a headless-browser resolver for sites yt-dlp can't handle."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
