@@ -37,7 +37,8 @@ optional) win over Settings, and Settings shows which ones are set:
 | `VIDGRAB_DATA_DIR` | `%LOCALAPPDATA%\vidgrab` | Job DB, browser profile, temp, logs |
 | `VIDGRAB_PORT` / `VIDGRAB_HOST` | `8765` / `127.0.0.1` | |
 | `VIDGRAB_MAX_JOBS` | `3` | Concurrent downloads |
-| `VIDGRAB_CONNECTIONS` | `8` | Most connections per download (HLS/DASH fragments, or byte ranges of one file; adapts below this) |
+| `VIDGRAB_CONNECTIONS` | `8` | Most connections for one file (byte ranges; adapts below this) |
+| `VIDGRAB_STREAM_CONNECTIONS` | `32` | Most connections for a stream in pieces (HLS/DASH). Starts at `VIDGRAB_CONNECTIONS`; if you set that one, it's the limit here too |
 | `VIDGRAB_BROWSER_TIMEOUT` | `45` | Seconds to wait for a page's player to request media |
 | `VIDGRAB_CAPTURE_TIMEOUT` | `10800` | Upper limit for one MSE capture |
 | `VIDGRAB_CAPTURE_RATE` | `4` | Playback speed during capture (players may clamp it) |
@@ -70,6 +71,7 @@ vidgrab/
   pipeline.py   stage order and fallbacks
   engine.py     yt-dlp wrapper (formats, retries, progress, cancel)
   fastdl.py     multi-connection downloads of single HTTP files (byte ranges)
+  streamdl.py   HLS/DASH pieces: missing ones retried, connections adapted
   browser.py    Playwright: network sniffing, MSE capture, DRM detection, login
   media.py      URL classification, manifest inspection, ranking (pure, unit-tested)
   remux.py      ffmpeg: joins captured renditions, muxes tracks
@@ -113,6 +115,14 @@ extracting the page twice. Files are assembled on the download folder's drive,
 so a finished file is renamed into place rather than copied across drives. For
 pages yt-dlp has no extractor for, Chrome starts while yt-dlp is still trying,
 launches once (its UA is remembered), and closes after 10 idle minutes.
+
+**Streams in pieces.** HLS and DASH videos come as hundreds of small files. The
+same tuning applies, starting at 8 connections and going up to 32 while that
+helps; what worked on a server is remembered for a day. A piece that can't be
+downloaded doesn't hold up the others: it's tried again in rounds (after 3, 10
+and 30 seconds, for as long as that brings some in), then once more with a fresh
+link. If pieces are still missing the download says how many; if it's over a
+tenth of the video, it fails and the next stream is tried.
 
 **Follow the bytes.** While a `blob:` player plays, vidgrab records both what
 the page downloaded and every chunk the player appended, and matches them byte

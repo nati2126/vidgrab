@@ -393,6 +393,8 @@ class JobManager:
                                  error=f"Downloaded, but the file can't be played: {broken}. "
                                        "Retry to download it again.")
                     continue
+                if result.warning:  # says more than "shorter than expected"
+                    extra["warning"] = result.warning
                 self._finish(
                     job,
                     status=JobStatus.DONE,

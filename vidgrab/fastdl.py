@@ -74,6 +74,7 @@ class Throttle:
         self.limit = max(1, min(start, self.ceiling))
         self.peak = self.limit
         self.active = 0
+        self.accepts: int | None = None  # what the server cut us down to, if it did
         self._clock = clock
         self._cond = threading.Condition()
         self._growing = self.limit < self.ceiling
@@ -130,6 +131,7 @@ class Throttle:
             if self.limit > 1:
                 self.limit = max(1, self.limit // 2)
                 log.info("Server pushed back; down to %d connection(s)", self.limit)
+            self.accepts = self.limit
             self._growing = False
             self._cond.notify_all()
 

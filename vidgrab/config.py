@@ -60,6 +60,9 @@ class Settings:
     max_concurrent_jobs: int = 3
     # Connections per download (HLS/DASH fragments, or byte ranges of one file).
     connections: int = 8
+    # Streams in pieces (HLS/DASH) start at `connections` and go up to this many
+    # while it makes them faster.
+    stream_connections: int = 32
     # Seconds to wait on a page for a media request to show up.
     browser_timeout: float = 45.0
     # Hard cap on real-time MSE capture of a single video.
@@ -160,6 +163,8 @@ class Settings:
             port=int(_env("PORT", "8765")),
             max_concurrent_jobs=max(1, int(_env("MAX_JOBS") or pick("max_concurrent_jobs", 3))),
             connections=max(1, int(_env("CONNECTIONS", "8"))),
+            # Whoever set CONNECTIONS meant it as the limit for everything.
+            stream_connections=max(1, int(_env("STREAM_CONNECTIONS") or _env("CONNECTIONS") or "32")),
             browser_timeout=float(_env("BROWSER_TIMEOUT", "45")),
             capture_timeout=float(_env("CAPTURE_TIMEOUT", str(3 * 60 * 60))),
             capture_playback_rate=float(_env("CAPTURE_RATE", "4")),
